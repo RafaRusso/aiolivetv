@@ -1,6 +1,7 @@
 import type {
   ChannelInfo,
   ChannelSourceDiagnostic,
+  ChannelStreamSource,
   ChannelsResponse,
   RemovedChannelInfo,
 } from '@/lib/api';
@@ -202,6 +203,8 @@ export function clearAutomaticChannelMappings(
     streams: mapping.streams?.filter(
       (stream) =>
         isManualStreamMapping(stream) ||
+        // Accepted names are written by hand; a new match would not have them.
+        Boolean(stream.match) ||
         (stream.confidence ?? 0) === 0 ||
         // A catalog's own playback binding is not a match to another channel.
         (stream.addonId === mapping.canonicalAddonId &&
@@ -337,6 +340,7 @@ export function restoreIncompleteSourceMappings(
         channelId: stream.channelId,
         confidence: stream.confidence ?? 0,
         matchReasons: undefined,
+        match: stream.match,
         enabled: stream.enabled !== false,
       };
     };
@@ -368,17 +372,53 @@ export type ChannelMappingProjectionCache = WeakMap<
   { customized: boolean; custom?: boolean; mapping: ChannelMapping | undefined }
 >;
 
+/**
+ * The config can change the accepted names after the scan, so a saved link
+ * decides them, not the channel on screen.
+ */
+export function withSavedMatches(
+  channel: ChannelInfo,
+  saved: ChannelMapping | undefined
+): ChannelInfo {
+  if (
+    !saved?.streams ||
+    ![...saved.streams, ...channel.mappings].some((stream) => stream.match)
+  )
+    return channel;
+  const savedStreams = new Map(
+    saved.streams.map((stream) => [
+      publicStreamKey(stream.addonId, stream.channelId),
+      stream,
+    ])
+  );
+  let changed = false;
+  const mappings = channel.mappings.map((mapping) => {
+    const stream = savedStreams.get(
+      publicStreamKey(mapping.addonId, mapping.channelId)
+    );
+    if (!stream || equal(stream.match, mapping.match)) return mapping;
+    changed = true;
+    return { ...mapping, match: stream.match };
+  });
+  return changed ? { ...channel, mappings } : channel;
+}
+
 export function buildVisibleChannelMappings(
   channels: ChannelInfo[],
   currentMappings: UserData['channelMappings'],
   customizedIds: ReadonlySet<string>,
-  cache: ChannelMappingProjectionCache
+  cache: ChannelMappingProjectionCache,
+  /** Just merged: their links may come from another channel's saved mapping. */
+  mergedIds?: ReadonlySet<string>
 ): ChannelMapping[] {
   const byId = new Map((currentMappings ?? []).map((item) => [item.id, item]));
   const visibleIds = new Set(channels.map((channel) => channel.id));
   const result: ChannelMapping[] = [];
-  for (const channel of channels) {
-    const existing = byId.get(channel.id);
+  for (const scanned of channels) {
+    const existing = byId.get(scanned.id);
+    const channel = mergedIds?.has(scanned.id)
+      ? scanned
+      : withSavedMatches(scanned, existing);
     const isCustom = Boolean(
       channel.custom || existing?.custom || isCustomChannelId(channel.id)
     );
@@ -401,6 +441,7 @@ export function buildVisibleChannelMappings(
         .map((mapping) => ({
           addonId: mapping.addonId,
           channelId: mapping.channelId,
+          ...(mapping.match ? { match: mapping.match } : {}),
           confidence: mapping.confidence,
           enabled: mapping.enabled,
           ...(mapping.url
@@ -511,11 +552,41 @@ export function unlinkChannelStream(
         name: mapping.name,
         poster: mapping.poster,
         confidence: mapping.confidence,
+        ...(mapping.match ? { match: mapping.match } : {}),
       },
       ...(channel.availableStreamSources ?? []).filter(
         (source) => !matches(source)
       ),
     ],
+  };
+}
+
+export function linkChannelStream(
+  channel: ChannelInfo,
+  source: ChannelStreamSource
+): ChannelInfo {
+  const isOther = (item: { addonId: string; channelId: string }) =>
+    item.addonId !== source.addonId || item.channelId !== source.channelId;
+  return {
+    ...channel,
+    mappings: [
+      ...channel.mappings,
+      {
+        id: source.channelId,
+        addonId: source.addonId,
+        addonName: source.addonName,
+        channelId: source.channelId,
+        name: source.name,
+        poster: source.poster,
+        ...(source.match ? { match: source.match } : {}),
+        confidence: 0,
+        enabled: true,
+        epgProvider: false,
+        canStream: true,
+      },
+    ],
+    rejectedStreams: channel.rejectedStreams?.filter(isOther),
+    availableStreamSources: channel.availableStreamSources?.filter(isOther),
   };
 }
 

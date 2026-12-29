@@ -100,6 +100,9 @@ class StreamParser {
       notWebReady: stream.behaviorHints?.notWebReady ?? undefined,
       videoHash: stream.behaviorHints?.videoHash ?? undefined,
       originalName: stream.name ?? undefined,
+      ...(stream.title && stream.title !== stream.description
+        ? { originalTitle: stream.title }
+        : {}),
       originalDescription: (stream.description || stream.title) ?? undefined,
     };
 

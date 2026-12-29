@@ -1,6 +1,7 @@
 import { ParsedStream, SortCriterion, UserData } from '../db/schemas.js';
 import { createLogger, constants } from '../utils/index.js';
 import { StreamContext } from './index.js';
+import { restoreMatchOrder } from './source-match.js';
 
 const logger = createLogger('sorter');
 
@@ -53,7 +54,11 @@ class StreamSorter {
       },
       'sort complete'
     );
-    return [...pinnedToTopStreams, ...sortedStreams, ...pinnedToBottomStreams];
+    return restoreMatchOrder([
+      ...pinnedToTopStreams,
+      ...sortedStreams,
+      ...pinnedToBottomStreams,
+    ]);
   }
 
   private dynamicSortKey(

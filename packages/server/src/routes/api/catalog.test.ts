@@ -401,6 +401,7 @@ async function scan(
                         {
                           addonId: 'streams',
                           channelId: 'gone',
+                          match: ['BR ESPN'],
                           confidence: 0,
                           enabled: false,
                         },
@@ -413,6 +414,7 @@ async function scan(
                         {
                           addonId: 'streams',
                           channelId: 'bbc-stream',
+                          match: ['BBC One', 'BBC 1'],
                           confidence: 0,
                         },
                       ]
@@ -738,7 +740,10 @@ describe('Channels prepared matching', () => {
       enabled: false,
       canStream: false,
       confidence: 0,
+      match: ['BR ESPN'],
     });
+    expect(bbc.mappings[2]).toMatchObject({ match: ['BBC One', 'BBC 1'] });
+    expect(bbc.mappings[1]).not.toHaveProperty('match');
     expect(bbc.mappings[1]).toMatchObject({
       canStream: true,
       url: 'https://example.com/live.m3u8',

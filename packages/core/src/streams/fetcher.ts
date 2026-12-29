@@ -6,6 +6,8 @@ import {
   getTimeTakenSincePoint,
 } from '../utils/index.js';
 import { Wrapper } from '../main/wrapper.js';
+import { getChannelMapping } from '../main/channelMappings.js';
+import { selectMatchingStreams } from './source-match.js';
 import {
   ExitConditionEvaluator,
   GroupConditionEvaluator,
@@ -137,14 +139,25 @@ class StreamFetcher {
       try {
         const streamType = addonStreamTypes?.get(addon.instanceId!) ?? type;
         const requestIds = addonIds?.get(addon.instanceId!) ?? [id];
+        const linkedSources = addonIds
+          ? getChannelMapping(this.userData, id)?.streams?.filter(
+              (source) =>
+                source.addonId === addon.instanceId && source.enabled !== false
+            )
+          : undefined;
         const wrapper = new Wrapper(addon);
         const results = await Promise.allSettled(
           requestIds.map(async (requestId) => {
-            const streams = await wrapper.getStreams(
-              streamType,
-              replay?.sources.has(addon.instanceId!)
-                ? requestId + replay.suffix
-                : requestId
+            // Before any filter, limit or deduplication can drop a stream.
+            const streams = selectMatchingStreams(
+              await wrapper.getStreams(
+                streamType,
+                replay?.sources.has(addon.instanceId!)
+                  ? requestId + replay.suffix
+                  : requestId
+              ),
+              linkedSources?.find((source) => source.channelId === requestId)
+                ?.match
             );
             return addonIds
               ? streams.map((stream) => ({

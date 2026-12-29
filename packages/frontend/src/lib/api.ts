@@ -257,6 +257,8 @@ export interface ChannelStreamSource {
   name: string;
   poster?: string | null;
   confidence?: number;
+  /** Kept from an unlinked stream so linking it again restores it. */
+  match?: string[];
 }
 
 export interface DeclaredStreamInfo {
@@ -308,6 +310,8 @@ export interface ChannelInfo {
     poster?: string | null;
     confidence: number;
     matchReasons?: string[];
+    /** Stream labels this link accepts. Edited only in the config file. */
+    match?: string[];
     enabled: boolean;
     epgProvider: boolean;
     canStream: boolean;

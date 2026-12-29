@@ -887,6 +887,8 @@ export const LiveStreamMetadataSchema = z.object({
     .optional(),
   streamName: z.string().optional(),
   sourceChannelId: z.string().optional(),
+  /** Position in the link's `match` list of the name this stream matched. */
+  matchRank: z.number().optional(),
   streamUrl: z.string().optional(),
   streamHost: z.string().optional(),
   streamPathType: z.string().optional(),
@@ -1011,6 +1013,8 @@ export const ParsedStreamSchema = z.object({
     })
     .optional(),
   originalName: z.string().optional(),
+  /** Only set when the source sends both a title and a different description. */
+  originalTitle: z.string().optional(),
   originalDescription: z.string().optional(),
   extra: z.record(z.string(), z.any()).optional(),
   live: LiveStreamMetadataSchema.optional(),

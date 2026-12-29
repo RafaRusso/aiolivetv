@@ -565,6 +565,7 @@ router.post(
             channelId: string;
             confidence: number;
             matchReasons?: string[];
+            match?: string[];
             enabled: boolean;
             url?: string;
             headers?: Record<string, string>;
@@ -1304,7 +1305,8 @@ router.post(
         candidate: Candidate,
         confidence: number,
         enabled = true,
-        matchReasons?: string[]
+        matchReasons?: string[],
+        match?: string[]
       ) => {
         if (!candidate.canStream) return;
         channel.mappings.push({
@@ -1315,6 +1317,7 @@ router.post(
           channelId: candidate.id,
           confidence,
           ...(matchReasons?.length ? { matchReasons } : {}),
+          ...(match ? { match } : {}),
           enabled,
           declared: declaredForCandidate(candidate),
         });
@@ -1376,6 +1379,7 @@ router.post(
           addonId: string;
           channelId: string;
           name?: string;
+          match?: string[];
           confidence?: number;
           enabled?: boolean;
         },
@@ -1386,7 +1390,9 @@ router.post(
             channel,
             candidate,
             source.confidence ?? 0,
-            source.enabled !== false
+            source.enabled !== false,
+            undefined,
+            source.match
           );
           return;
         }
@@ -1403,6 +1409,7 @@ router.post(
           canStream: false,
           contributesChannels: false,
           confidence: source.confidence ?? 1,
+          ...(source.match ? { match: source.match } : {}),
           enabled: source.enabled !== false,
           declared: source.name
             ? (parseDeclaredStreamInfo({ name: source.name }) ?? null)

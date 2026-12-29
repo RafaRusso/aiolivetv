@@ -296,3 +296,15 @@ it('migrates external channel bindings, groups and ordering once on load', () =>
   expect(applyMigrations(result)).toEqual(result);
   expect(config.channelMappings[0].id).toBe(id);
 });
+
+it('keeps the accepted names of a link when saving, exporting and importing', () => {
+  const config = legacyConfig();
+  const match = ['BR┃ ESPN HD', 'BR: ESPN'];
+  config.channelMappings![0].streams![0].match = match;
+  const saved = normalizeUserData(applyMigrations(config));
+  const imported = applyMigrations(JSON.parse(JSON.stringify(saved)));
+  const mappings = UserDataSchema.shape.channelMappings.parse(
+    imported.channelMappings
+  );
+  expect(mappings?.[0].streams?.[0].match).toEqual(match);
+});

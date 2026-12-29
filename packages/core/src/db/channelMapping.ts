@@ -18,6 +18,11 @@ export const ChannelStreamSource = z.object({
     .refine(isHttpUrl, 'Stream URL must use http:// or https://')
     .optional(),
   name: z.string().min(1).optional(),
+  /**
+   * Stream labels this link accepts, by priority. Without it, all are kept.
+   * If the same source channel is linked twice here, only the first list counts.
+   */
+  match: z.array(z.string().min(1).max(200)).max(50).optional(),
   confidence: z.number().min(0).max(1).optional(),
   enabled: z.boolean().optional(),
   headers: z.record(z.string().min(1), z.string().min(1)).optional(),

@@ -62,7 +62,9 @@ import {
   clearAutomaticChannelMappings,
   restoreIncompleteSourceMappings,
   unreadCatalogsNote,
+  linkChannelStream,
   unlinkChannelStream,
+  withSavedMatches,
   canUnlinkChannelStream,
   type ChannelMappingProjectionCache,
   filterChannelsByReview,
@@ -317,7 +319,8 @@ export function ChannelsMenu() {
     (
       nextChannels: ChannelInfo[],
       currentMappings: typeof userData.channelMappings,
-      extraCustomizedIds?: Iterable<string>
+      extraCustomizedIds?: Iterable<string>,
+      mergedIds?: ReadonlySet<string>
     ) => {
       const customized = new Set(customizedIds);
       for (const id of extraCustomizedIds ?? []) customized.add(id);
@@ -326,7 +329,8 @@ export function ChannelsMenu() {
         nextChannels,
         currentMappings,
         customized,
-        mappingProjectionCache.current
+        mappingProjectionCache.current,
+        mergedIds
       );
     },
     [customizedIds]
@@ -621,32 +625,7 @@ export function ChannelsMenu() {
             item.addonId === addonId && item.channelId === streamChannelId
         );
         if (!source) return channel;
-        return {
-          ...channel,
-          mappings: [
-            ...channel.mappings,
-            {
-              id: source.channelId,
-              addonId: source.addonId,
-              addonName: source.addonName,
-              channelId: source.channelId,
-              name: source.name,
-              poster: source.poster,
-              confidence: 0,
-              enabled: true,
-              epgProvider: false,
-              canStream: true,
-            },
-          ],
-          rejectedStreams: channel.rejectedStreams?.filter(
-            (item) =>
-              !(item.addonId === addonId && item.channelId === streamChannelId)
-          ),
-          availableStreamSources: channel.availableStreamSources?.filter(
-            (item) =>
-              !(item.addonId === addonId && item.channelId === streamChannelId)
-          ),
-        };
+        return linkChannelStream(channel, source);
       })
     );
     setLinkStreamTargets((current) => ({ ...current, [channelId]: '' }));
@@ -1260,7 +1239,14 @@ export function ChannelsMenu() {
     const currentResponse = asChannelsResponse(
       queryClient.getQueryData<ChannelsResponse>(queryKey)
     );
-    const result = mergeDuplicateChannels(currentResponse.channels);
+    const savedById = new Map(
+      userDataRef.current.channelMappings?.map((item) => [item.id, item])
+    );
+    const result = mergeDuplicateChannels(
+      currentResponse.channels.map((channel) =>
+        withSavedMatches(channel, savedById.get(channel.id))
+      )
+    );
     if (result.mergedCount === 0) return;
     const hiddenIdSet = new Set(
       result.hiddenChannels.map((channel) => channel.id)
@@ -1292,7 +1278,8 @@ export function ChannelsMenu() {
         buildVisibleMappings(
           result.channels,
           current.channelMappings,
-          result.customizedIds
+          result.customizedIds,
+          new Set(result.groups.map((group) => group.primaryId))
         ),
         hiddenIdSet,
         currentResponse.channels
