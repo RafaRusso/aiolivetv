@@ -276,6 +276,7 @@ export interface DeclaredStreamInfo {
 
 export interface ChannelInfo {
   id: string;
+  custom?: boolean;
   name: string;
   poster?: string | null;
   canonicalAddonId: string;

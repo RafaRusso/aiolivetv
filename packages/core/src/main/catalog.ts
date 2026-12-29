@@ -29,11 +29,15 @@ import type {
 import {
   applyLiveChannelGroupOverlay,
   deduplicateLiveTvItems,
+  getVisibleCustomChannelMappings,
   isLiveChannelType,
   isLiveChannelVisible,
   sortLiveCatalogItems,
 } from './channelMappings.js';
-import { normalizeChannelGroup } from '../utils/channelName.js';
+import {
+  normalizeChannelGroup,
+  resolveChannelGroup,
+} from '../utils/channelName.js';
 import {
   shuffleCache,
   mergedCatalogCache,
@@ -1188,6 +1192,44 @@ export async function getMergedCatalog(
 
   const fetchResults = await Promise.all(fetchPromises);
 
+  const customItems: MetaPreview[] = isLiveMerged
+    ? getVisibleCustomChannelMappings(ctx.userData)
+        .filter((mapping) => {
+          if (!isSearchRequest) return true;
+          const query = parsedExtras.search!.trim().toLowerCase();
+          if (!query) return true;
+          const name = (mapping.name?.trim() || mapping.id).toLowerCase();
+          const rawGroup = (mapping.group?.trim() || '').toLowerCase();
+          const normalizedGroup =
+            normalizeChannelGroup(mapping.group)?.toLowerCase() ?? '';
+          const mergedGroup =
+            resolveChannelGroup(
+              normalizeChannelGroup(mapping.group),
+              isLiveTvMergedCatalogId(id)
+                ? ctx.userData.channelGroupMerges
+                : undefined
+            )?.toLowerCase() ?? '';
+          return (
+            name.includes(query) ||
+            rawGroup.includes(query) ||
+            normalizedGroup.includes(query) ||
+            mergedGroup.includes(query)
+          );
+        })
+        .map((mapping) => {
+          const poster = mapping.poster?.trim() || undefined;
+          const group = mapping.group?.trim() || undefined;
+          return {
+            id: mapping.id,
+            type: constants.TV_TYPE,
+            name: mapping.name?.trim() || mapping.id,
+            poster,
+            logo: poster,
+            genres: group ? [group] : undefined,
+          };
+        })
+    : [];
+
   const nonSkippedResults = fetchResults.filter((r) => !r.skipped);
   const cacheable = nonSkippedResults.every(
     (result) => result.success && result.cacheable !== false
@@ -1208,7 +1250,7 @@ export async function getMergedCatalog(
     },
     'merged catalog fetch completed'
   );
-  if (allFailed) {
+  if (allFailed && customItems.length === 0) {
     return {
       success: false,
       data: [],
@@ -1245,6 +1287,9 @@ export async function getMergedCatalog(
     itemsBySource,
     mergedCatalog.mergeMethod
   );
+  if (customItems.length > 0) {
+    allItems = [...allItems, ...customItems];
+  }
 
   logger.debug(
     { catalog: mergedCatalog.name, count: allItems.length },

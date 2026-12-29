@@ -226,7 +226,9 @@ export function ChannelMappingModal({
                       <p className="min-w-0 truncate text-sm font-medium">
                         {manual ? mapping.name : mapping.addonName}
                       </p>
-                      {mapping.addonId === channel.canonicalAddonId ? (
+                      {!manual &&
+                      !channel.custom &&
+                      mapping.addonId === channel.canonicalAddonId ? (
                         <span className="text-xs text-blue-400">Canonical</span>
                       ) : null}
                       {manual ? (
@@ -320,6 +322,7 @@ export function ChannelMappingModal({
                         </Button>
                       ) : null}
                       {!manual &&
+                      !channel.custom &&
                       mapping.addonId !== channel.canonicalAddonId ? (
                         <Button
                           size="sm"

@@ -1,8 +1,15 @@
-import { externalChannelSource, publicChannelId } from '../utils/identity.js';
+import {
+  externalChannelSource,
+  isCustomChannelId,
+  publicChannelId,
+} from '../utils/identity.js';
 import type { ParsedFile, ParsedStream, UserData } from '../db/index.js';
 import { parseDeclaredStreamInfo } from '../streams/declared.js';
 import { CHANNEL_TYPE, LIVE_STREAM_TYPE, TV_TYPE } from '../utils/constants.js';
-import type { ChannelStreamSource } from '../db/channelMapping.js';
+import type {
+  ChannelMapping,
+  ChannelStreamSource,
+} from '../db/channelMapping.js';
 import {
   compactChannelName,
   compareChannelNames,
@@ -32,6 +39,34 @@ export function getCanonicalChannelId(id: string) {
 }
 
 export const MANUAL_STREAM_ADDON_ID = 'manual' as const;
+
+export function isCustomChannelMapping(
+  mapping?: Pick<ChannelMapping, 'id' | 'custom'> | null
+): boolean {
+  return Boolean(
+    mapping?.custom || (mapping?.id && isCustomChannelId(mapping.id))
+  );
+}
+
+export function getVisibleCustomChannelMappings(
+  userData: Pick<UserData, 'channelMappings'>
+): ChannelMapping[] {
+  const seen = new Set<string>();
+  const visible: ChannelMapping[] = [];
+  for (const mapping of userData.channelMappings ?? []) {
+    const canonicalId = getCanonicalChannelId(mapping.id);
+    if (seen.has(canonicalId)) continue;
+    seen.add(canonicalId);
+    if (
+      isCustomChannelMapping(mapping) &&
+      mapping.enabled !== false &&
+      !mapping.hidden
+    ) {
+      visible.push(mapping);
+    }
+  }
+  return visible;
+}
 
 export function isManualStreamSource(source: {
   addonId?: string;

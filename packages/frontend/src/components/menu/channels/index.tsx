@@ -1,5 +1,5 @@
 import React from 'react';
-import { BiRefresh, BiReset, BiUndo } from 'react-icons/bi';
+import { BiPlus, BiRefresh, BiReset, BiUndo } from 'react-icons/bi';
 import {
   LuArrowDownAZ,
   LuHash,
@@ -8,6 +8,7 @@ import {
   LuPowerOff,
   LuSquareCheck,
   LuTrash2,
+  LuUnlink,
 } from 'react-icons/lu';
 import { SearchIcon } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -41,6 +42,10 @@ import {
 } from './_components/channel-list-item';
 import { ChannelList } from './_components/channel-list';
 import { ChannelMappingModal } from './_components/channel-mapping-modal';
+import {
+  CustomChannelModal,
+  type CustomChannelDraft,
+} from './_components/custom-channel-modal';
 import { ManualHlsModal } from './_components/manual-hls-modal';
 import { NeedsReviewCard } from './_components/needs-review';
 import { RemovedChannelsCard } from './_components/removed-channels';
@@ -53,10 +58,19 @@ import {
   buildVisibleChannelMappings,
   clearAutomaticChannelMappings,
   unlinkChannelStream,
+  canUnlinkChannelStream,
   type ChannelMappingProjectionCache,
   filterChannelsByReview,
   findDuplicateGroups,
   getRemovedChannels,
+  getChannelSourceLabel,
+  getKnownChannelSources,
+  formatChannelSourceOption,
+  bulkSetChannelsEnabled,
+  bulkSetSourceStreamsEnabled,
+  bulkUnlinkSourceStreams,
+  createCustomChannelId,
+  isChannelSuggestion,
   isVisibleChannelSuggestion,
   isManualStreamMapping,
   buildManualStreamChannelId,
@@ -71,6 +85,7 @@ import {
   normalizeChannelGroup,
   resolveChannelGroup,
   parseStreamSourceKey,
+  streamSourceKey,
   compareChannelScans,
   channelDiagnosticReport,
   sourceActions,
@@ -81,6 +96,7 @@ export function ChannelsMenu() {
   const { userData, setUserData } = useUserData();
   const [search, setSearch] = React.useState('');
   const [groupFilter, setGroupFilter] = React.useState('');
+  const [sourceFilter, setSourceFilter] = React.useState('');
   const [groupToMerge, setGroupToMerge] = React.useState('');
   const [groupToKeep, setGroupToKeep] = React.useState('');
   const groupMerges = userData.channelGroupMerges;
@@ -91,6 +107,10 @@ export function ChannelsMenu() {
   > | null>(null);
   const [preferredSortMode, setSortMode] = React.useState<ChannelSortMode>();
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(new Set());
+  const [sourceRemoveTarget, setSourceRemoveTarget] = React.useState<{
+    label: string;
+    channelIds: string[];
+  } | null>(null);
   const [linkStreamTargets, setLinkStreamTargets] = React.useState<
     Record<string, string>
   >({});
@@ -98,7 +118,10 @@ export function ChannelsMenu() {
     () =>
       new Set(
         (userData.channelMappings ?? [])
-          .filter((mapping) => mapping.name || mapping.poster || mapping.group)
+          .filter(
+            (mapping) =>
+              mapping.custom || mapping.name || mapping.poster || mapping.group
+          )
           .map((mapping) => mapping.id)
       )
   );
@@ -113,6 +136,7 @@ export function ChannelsMenu() {
   const mappingModal = useDisclosure(false);
   const editModal = useDisclosure(false);
   const manualHlsModal = useDisclosure(false);
+  const customChannelModal = useDisclosure(false);
   const [editingManualStream, setEditingManualStream] = React.useState<
     ChannelInfo['mappings'][number] | null
   >(null);
@@ -684,6 +708,9 @@ export function ChannelsMenu() {
           return {
             ...previous,
             id,
+            ...(channel?.custom || previous?.custom
+              ? { custom: true as const }
+              : {}),
             hidden: true as const,
             enabled: false,
             name: channel?.name ?? previous?.name,
@@ -740,6 +767,102 @@ export function ChannelsMenu() {
       [channelId]
     );
   };
+
+  const createCustomChannel = (draft: CustomChannelDraft) => {
+    const existingIds = new Set([
+      ...channels.map((channel) => channel.id),
+      ...(userData.channelMappings ?? []).map((mapping) => mapping.id),
+    ]);
+    const id = createCustomChannelId(existingIds);
+    const normalizedGroup = draft.group
+      ? normalizeChannelGroup(draft.group)
+      : undefined;
+    const mappings: ChannelInfo['mappings'] = draft.streams.map((details) => {
+      const streamChannelId = buildManualStreamChannelId(details.url);
+      const fields = persistableManualStreamFields(details);
+      return {
+        id: streamChannelId,
+        addonId: MANUAL_STREAM_ADDON_ID,
+        addonName: 'Manual HLS',
+        channelId: streamChannelId,
+        poster: null,
+        confidence: 0,
+        enabled: true,
+        epgProvider: false,
+        canStream: true,
+        ...fields,
+        declared: declaredFromManualDetails(details),
+      };
+    });
+    const newChannel: ChannelInfo = {
+      id,
+      custom: true,
+      name: draft.name,
+      poster: draft.poster || null,
+      canonicalAddonId: MANUAL_STREAM_ADDON_ID,
+      sourceName: 'Custom',
+      enabled: true,
+      epgProvider: Boolean(draft.epgSource),
+      ...(normalizedGroup ? { group: normalizedGroup } : {}),
+      ...(draft.epgSource ? { epgSource: draft.epgSource } : {}),
+      ...(draft.epgSource && draft.epgMode
+        ? {
+            epgMode: draft.epgMode,
+            epgFallbackSources: draft.epgFallbackSources,
+          }
+        : {}),
+      mappings,
+    };
+    setCustomizedIds((current) => new Set(current).add(id));
+    setChannels((current) => [...current, newChannel], [id]);
+  };
+
+  const inventoryEpgSources = React.useMemo(() => {
+    const byKey = new Map<
+      string,
+      NonNullable<ChannelInfo['availableEpgSources']>[number]
+    >();
+    const add = (
+      source: NonNullable<ChannelInfo['availableEpgSources']>[number]
+    ) => {
+      const key = streamSourceKey(source.addonId, source.channelId);
+      if (!byKey.has(key)) byKey.set(key, source);
+    };
+    for (const channel of channels) {
+      if (channel.epgProvider && !channel.custom) {
+        add({
+          addonId: channel.canonicalAddonId,
+          addonName: getChannelSourceLabel(channel),
+          channelId: channel.id,
+          name: channel.name,
+        });
+      }
+      for (const mapping of channel.mappings) {
+        if (mapping.epgProvider) {
+          add({
+            addonId: mapping.addonId,
+            addonName: mapping.addonName,
+            channelId: mapping.channelId,
+            name: mapping.name,
+          });
+        }
+      }
+      for (const source of channel.availableEpgSources ?? []) {
+        add(source);
+      }
+    }
+    return [...byKey.values()].sort((left, right) => {
+      const addonCompare = left.addonName.localeCompare(
+        right.addonName,
+        undefined,
+        { sensitivity: 'base' }
+      );
+      if (addonCompare !== 0) return addonCompare;
+      return left.name.localeCompare(right.name, undefined, {
+        sensitivity: 'base',
+      });
+    });
+  }, [channels]);
 
   const reviewedChannels = React.useMemo(() => {
     const reviewed = filterChannelsByReview(
@@ -808,6 +931,15 @@ export function ChannelsMenu() {
       ].sort(),
     [channels]
   );
+  const knownSources = React.useMemo(
+    () => getKnownChannelSources(channels, channelsResponse.sources),
+    [channels, channelsResponse.sources]
+  );
+  React.useEffect(() => {
+    if (sourceFilter && !knownSources.some((item) => item.id === sourceFilter)) {
+      setSourceFilter('');
+    }
+  }, [knownSources, sourceFilter]);
   const hasSourceNumbers = React.useMemo(
     () => channels.some((channel) => channel.channelNumber !== undefined),
     [channels]
@@ -831,6 +963,7 @@ export function ChannelsMenu() {
             group: groupFilter,
             country: countryFilter,
             language: languageFilter,
+            source: sourceFilter,
           });
         }),
         sortMode,
@@ -842,6 +975,7 @@ export function ChannelsMenu() {
       groupFilter,
       countryFilter,
       languageFilter,
+      sourceFilter,
       sortMode,
       userData.channelOrder,
     ]
@@ -853,6 +987,60 @@ export function ChannelsMenu() {
   );
 
   const visibleIds = filteredChannels.map((channel) => channel.id);
+  const filteredChannelIds = React.useMemo(
+    () => new Set(filteredChannels.map((channel) => channel.id)),
+    [filteredChannels]
+  );
+  const activeSource = React.useMemo(
+    () => knownSources.find((item) => item.id === sourceFilter) ?? null,
+    [knownSources, sourceFilter]
+  );
+  const ownedInView = React.useMemo(
+    () =>
+      sourceFilter
+        ? filteredChannels.filter(
+            (channel) => channel.canonicalAddonId === sourceFilter
+          )
+        : [],
+    [filteredChannels, sourceFilter]
+  );
+  const ownedInViewIds = React.useMemo(
+    () => new Set(ownedInView.map((channel) => channel.id)),
+    [ownedInView]
+  );
+  const allOwnedInViewSelected =
+    ownedInView.length > 0 &&
+    ownedInView.every((channel) => selectedIds.has(channel.id));
+  const sourceStreamStats = React.useMemo(() => {
+    if (!sourceFilter) {
+      return {
+        total: 0,
+        unlinkable: 0,
+        hasEnabled: false,
+        hasDisabled: false,
+      };
+    }
+    let total = 0;
+    let unlinkable = 0;
+    let hasEnabled = false;
+    let hasDisabled = false;
+    for (const channel of filteredChannels) {
+      for (const mapping of channel.mappings) {
+        if (mapping.addonId !== sourceFilter) continue;
+        if (mapping.canStream && !isChannelSuggestion(mapping.confidence)) {
+          total += 1;
+          if (mapping.enabled) hasEnabled = true;
+          else hasDisabled = true;
+        }
+        if (canUnlinkChannelStream(channel, mapping)) {
+          unlinkable += 1;
+        }
+      }
+    }
+    return { total, unlinkable, hasEnabled, hasDisabled };
+  }, [filteredChannels, sourceFilter]);
+  const streamMatchesInView = sourceStreamStats.total;
+  const unlinkableStreamsInView = sourceStreamStats.unlinkable;
 
   const moveChannel = (from: number, to: number) => {
     if (from === to) return;
@@ -878,7 +1066,12 @@ export function ChannelsMenu() {
   const selectedChannels = channels.filter((channel) =>
     selectedIds.has(channel.id)
   );
-  const toggleWillEnable = selectedChannels.some((channel) => !channel.enabled);
+  const anySelectedDisabled = selectedChannels.some(
+    (channel) => !channel.enabled
+  );
+  const anySelectedEnabled = selectedChannels.some(
+    (channel) => channel.enabled
+  );
   const selectedMappingChannel =
     channels.find((channel) => channel.id === mappingChannelId) ?? null;
   const alternativesQuery = useQuery({
@@ -939,14 +1132,9 @@ export function ChannelsMenu() {
     });
   };
 
-  const batchToggleEnabled = () => {
-    const nextValue = toggleWillEnable;
+  const batchSetEnabled = (enabled: boolean) => {
     setChannels((current) =>
-      current.map((channel) =>
-        selectedIds.has(channel.id)
-          ? { ...channel, enabled: nextValue }
-          : channel
-      )
+      bulkSetChannelsEnabled(current, selectedIds, enabled)
     );
   };
 
@@ -954,6 +1142,45 @@ export function ChannelsMenu() {
     removeChannels(selectedIds);
     setSelectedIds(new Set());
   };
+
+  const batchRemoveConfirm = useConfirmationDialog({
+    title: 'Remove selected channels?',
+    description: `Remove ${selectedIds.size} selected channel${selectedIds.size === 1 ? '' : 's'} from your channel list? You can restore them later from Removed channels.`,
+    actionText: `Remove (${selectedIds.size})`,
+    actionIntent: 'alert',
+    onConfirm: batchRemove,
+  });
+
+  const sourceRemoveConfirm = useConfirmationDialog({
+    title: `Remove channels from ${sourceRemoveTarget?.label ?? 'source'}?`,
+    description: `Remove ${sourceRemoveTarget?.channelIds.length ?? 0} channel${sourceRemoveTarget?.channelIds.length === 1 ? '' : 's'} from "${sourceRemoveTarget?.label ?? 'this source'}"? You can restore them later from Removed channels.`,
+    actionText: `Remove (${sourceRemoveTarget?.channelIds.length ?? 0})`,
+    actionIntent: 'alert',
+    onConfirm: () => {
+      if (!sourceRemoveTarget) return;
+      removeChannels(sourceRemoveTarget.channelIds);
+      setSourceRemoveTarget(null);
+    },
+  });
+
+  const requestRemoveSourceChannels = (label: string, ids: string[]) => {
+    if (ids.length === 0) return;
+    setSourceRemoveTarget({ label, channelIds: ids });
+    sourceRemoveConfirm.open();
+  };
+
+  const sourceUnlinkConfirm = useConfirmationDialog({
+    title: `Unlink streams from ${activeSource?.label ?? 'source'}?`,
+    description: `Unlink ${unlinkableStreamsInView} stream${unlinkableStreamsInView === 1 ? '' : 's'} from "${activeSource?.label ?? sourceFilter}" in the current view? Unlinked streams are recorded as rejected so they will not be re-linked on refresh.`,
+    actionText: `Unlink (${unlinkableStreamsInView})`,
+    actionIntent: 'alert',
+    onConfirm: () => {
+      if (!sourceFilter) return;
+      setChannels((current) =>
+        bulkUnlinkSourceStreams(current, sourceFilter, filteredChannelIds)
+      );
+    },
+  });
 
   const openMappings = (channelId: string) => {
     setMappingChannelId(channelId);
@@ -1031,7 +1258,14 @@ export function ChannelsMenu() {
               Restore all
             </Button>
           ) : (
-            <div className="flex items-center gap-1 sm:gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-1 sm:gap-2">
+              <Button
+                size="sm"
+                leftIcon={<BiPlus className="h-4 w-4" />}
+                onClick={customChannelModal.open}
+              >
+                New channel
+              </Button>
               <IconButton
                 className="h-8 w-8 sm:h-10 sm:w-10"
                 rounded
@@ -1346,6 +1580,25 @@ export function ChannelsMenu() {
                       aria-label="Search channels"
                     />
                   </div>
+                  {knownSources.length > 0 ? (
+                    <div className="w-full sm:w-64">
+                      <Select
+                        options={[
+                          { value: '__all__', label: 'All sources' },
+                          ...knownSources.map((source) => ({
+                            value: source.id,
+                            label: formatChannelSourceOption(source),
+                          })),
+                        ]}
+                        value={sourceFilter || '__all__'}
+                        onValueChange={(value) =>
+                          setSourceFilter(value === '__all__' ? '' : value)
+                        }
+                        placeholder="Filter by source"
+                        aria-label="Filter by source"
+                      />
+                    </div>
+                  ) : null}
                   {knownGroups.length > 0 ? (
                     <div className="w-full sm:w-56">
                       <Select
@@ -1478,39 +1731,194 @@ export function ChannelsMenu() {
                       </div>
                     ))}
                   {hasSelection ? (
-                    <div className="flex animate-in fade-in items-center gap-1.5 duration-150">
+                    <div className="flex animate-in fade-in flex-wrap items-center gap-1.5 duration-150">
                       <span className="whitespace-nowrap text-xs font-semibold text-[--brand]">
                         {selectedIds.size} selected
                       </span>
-                      <IconButton
+                      <Button
                         size="sm"
-                        rounded
                         intent="primary-subtle"
-                        icon={
-                          toggleWillEnable ? (
-                            <LuPower className="h-3.5 w-3.5" />
-                          ) : (
-                            <LuPowerOff className="h-3.5 w-3.5" />
-                          )
-                        }
-                        onClick={batchToggleEnabled}
-                        title={
-                          toggleWillEnable
-                            ? 'Enable selected'
-                            : 'Disable selected'
-                        }
-                      />
-                      <IconButton
+                        leftIcon={<LuPower className="h-3.5 w-3.5" />}
+                        disabled={!anySelectedDisabled}
+                        onClick={() => batchSetEnabled(true)}
+                      >
+                        Enable
+                      </Button>
+                      <Button
                         size="sm"
-                        rounded
+                        intent="gray-subtle"
+                        leftIcon={<LuPowerOff className="h-3.5 w-3.5" />}
+                        disabled={!anySelectedEnabled}
+                        onClick={() => batchSetEnabled(false)}
+                      >
+                        Disable
+                      </Button>
+                      <Button
+                        size="sm"
                         intent="alert-subtle"
-                        icon={<LuTrash2 className="h-3.5 w-3.5" />}
-                        onClick={batchRemove}
-                        title="Remove selected"
-                      />
+                        leftIcon={<LuTrash2 className="h-3.5 w-3.5" />}
+                        onClick={batchRemoveConfirm.open}
+                      >
+                        Remove
+                      </Button>
                     </div>
                   ) : null}
                 </div>
+                {sourceFilter &&
+                activeSource &&
+                (ownedInView.length > 0 || streamMatchesInView > 0) ? (
+                  <div
+                    role="region"
+                    aria-label={`Batch actions for ${activeSource.label}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[--radius-md] border border-[--border] bg-[--subtle]/50 px-3 py-2"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold">
+                        {activeSource.label}
+                      </span>
+                      <span className="text-[--muted]">
+                        {[
+                          ownedInView.length > 0
+                            ? `${ownedInView.length} channel${ownedInView.length === 1 ? '' : 's'}`
+                            : null,
+                          streamMatchesInView > 0
+                            ? `${streamMatchesInView} stream${streamMatchesInView === 1 ? '' : 's'}`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}{' '}
+                        in view
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {ownedInView.length > 0 ? (
+                        <>
+                          <Button
+                            size="xs"
+                            intent={
+                              allOwnedInViewSelected ? 'primary' : 'gray-subtle'
+                            }
+                            leftIcon={<LuSquareCheck className="h-3.5 w-3.5" />}
+                            onClick={() =>
+                              setSelectedIds((current) => {
+                                const next = new Set(current);
+                                if (allOwnedInViewSelected) {
+                                  for (const channel of ownedInView) {
+                                    next.delete(channel.id);
+                                  }
+                                } else {
+                                  for (const channel of ownedInView) {
+                                    next.add(channel.id);
+                                  }
+                                }
+                                return next;
+                              })
+                            }
+                          >
+                            Select all ({ownedInView.length})
+                          </Button>
+                          <Button
+                            size="xs"
+                            intent="primary-subtle"
+                            leftIcon={<LuPower className="h-3.5 w-3.5" />}
+                            disabled={!ownedInView.some((c) => !c.enabled)}
+                            onClick={() =>
+                              setChannels((current) =>
+                                bulkSetChannelsEnabled(
+                                  current,
+                                  ownedInViewIds,
+                                  true
+                                )
+                              )
+                            }
+                          >
+                            Enable all ({ownedInView.length})
+                          </Button>
+                          <Button
+                            size="xs"
+                            intent="gray-subtle"
+                            leftIcon={<LuPowerOff className="h-3.5 w-3.5" />}
+                            disabled={!ownedInView.some((c) => c.enabled)}
+                            onClick={() =>
+                              setChannels((current) =>
+                                bulkSetChannelsEnabled(
+                                  current,
+                                  ownedInViewIds,
+                                  false
+                                )
+                              )
+                            }
+                          >
+                            Disable all ({ownedInView.length})
+                          </Button>
+                          <Button
+                            size="xs"
+                            intent="alert-subtle"
+                            leftIcon={<LuTrash2 className="h-3.5 w-3.5" />}
+                            onClick={() =>
+                              requestRemoveSourceChannels(
+                                activeSource.label,
+                                ownedInView.map((channel) => channel.id)
+                              )
+                            }
+                          >
+                            Remove all ({ownedInView.length})
+                          </Button>
+                        </>
+                      ) : null}
+                      {streamMatchesInView > 0 ? (
+                        <>
+                          <Button
+                            size="xs"
+                            intent="primary-subtle"
+                            leftIcon={<LuPower className="h-3.5 w-3.5" />}
+                            disabled={!sourceStreamStats.hasDisabled}
+                            onClick={() =>
+                              setChannels((current) =>
+                                bulkSetSourceStreamsEnabled(
+                                  current,
+                                  sourceFilter,
+                                  true,
+                                  filteredChannelIds
+                                )
+                              )
+                            }
+                          >
+                            Enable streams ({streamMatchesInView})
+                          </Button>
+                          <Button
+                            size="xs"
+                            intent="gray-subtle"
+                            leftIcon={<LuPowerOff className="h-3.5 w-3.5" />}
+                            disabled={!sourceStreamStats.hasEnabled}
+                            onClick={() =>
+                              setChannels((current) =>
+                                bulkSetSourceStreamsEnabled(
+                                  current,
+                                  sourceFilter,
+                                  false,
+                                  filteredChannelIds
+                                )
+                              )
+                            }
+                          >
+                            Disable streams ({streamMatchesInView})
+                          </Button>
+                          {unlinkableStreamsInView > 0 ? (
+                            <Button
+                              size="xs"
+                              intent="alert-subtle"
+                              leftIcon={<LuUnlink className="h-3.5 w-3.5" />}
+                              onClick={sourceUnlinkConfirm.open}
+                            >
+                              Unlink streams ({unlinkableStreamsInView})
+                            </Button>
+                          ) : null}
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
                 {isMatchingStreams ? (
                   <p className="text-xs text-[--muted]">
                     Scanning stream sources and matching channels...
@@ -1640,7 +2048,7 @@ export function ChannelsMenu() {
             ) : filteredChannels.length === 0 ? (
               <p className="py-8 text-center text-[--muted]">
                 {channels.length === 0
-                  ? 'Add a Live TV addon, XMLTV guide, or M3U playlist on the Addons page.'
+                  ? 'Add a Live TV addon, XMLTV guide, or M3U playlist on the Addons page, or use New channel above to create a custom channel.'
                   : reviewedChannels.length === 0
                     ? 'No channels in this review list.'
                     : 'No channels match your search.'}
@@ -1655,8 +2063,96 @@ export function ChannelsMenu() {
                 <ChannelList
                   channels={filteredChannels}
                   groups={groupedChannels}
-                  resetKey={`${searchQuery}\0${groupFilter}\0${reviewFilter}\0${sortMode}`}
+                  resetKey={`${searchQuery}\0${groupFilter}\0${sourceFilter}\0${countryFilter}\0${languageFilter}\0${reviewFilter}\0${sortMode}`}
                   renderChannel={renderChannel}
+                  renderSourceHeader={
+                    sortMode === 'source'
+                      ? (sourceLabel, items) => {
+                          const itemIds = items.map((item) => item.id);
+                          const itemIdSet = new Set(itemIds);
+                          const allGroupSelected =
+                            items.length > 0 &&
+                            items.every((item) => selectedIds.has(item.id));
+                          const anyDisabled = items.some(
+                            (item) => !item.enabled
+                          );
+                          const anyEnabled = items.some((item) => item.enabled);
+                          return (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[--radius-md] bg-[--subtle]/60 px-2.5 py-1.5">
+                              <p className="text-xs font-semibold text-[--muted]">
+                                {sourceLabel} ({items.length})
+                              </p>
+                              <div className="flex flex-wrap items-center gap-1">
+                                <Button
+                                  size="xs"
+                                  intent={
+                                    allGroupSelected ? 'primary' : 'gray-subtle'
+                                  }
+                                  onClick={() => {
+                                    setSelectedIds((current) => {
+                                      const next = new Set(current);
+                                      if (allGroupSelected) {
+                                        for (const id of itemIds)
+                                          next.delete(id);
+                                      } else {
+                                        for (const id of itemIds) next.add(id);
+                                      }
+                                      return next;
+                                    });
+                                  }}
+                                >
+                                  {allGroupSelected ? 'Deselect' : 'Select'}
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  intent="primary-subtle"
+                                  disabled={!anyDisabled}
+                                  onClick={() =>
+                                    setChannels((current) =>
+                                      bulkSetChannelsEnabled(
+                                        current,
+                                        itemIdSet,
+                                        true
+                                      )
+                                    )
+                                  }
+                                >
+                                  Enable
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  intent="gray-subtle"
+                                  disabled={!anyEnabled}
+                                  onClick={() =>
+                                    setChannels((current) =>
+                                      bulkSetChannelsEnabled(
+                                        current,
+                                        itemIdSet,
+                                        false
+                                      )
+                                    )
+                                  }
+                                >
+                                  Disable
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  intent="alert-subtle"
+                                  onClick={() =>
+                                    requestRemoveSourceChannels(
+                                      sourceLabel,
+                                      itemIds
+                                    )
+                                  }
+                                >
+                                  Remove
+                                </Button>
+                              </div>
+                            </div>
+                          );
+                        }
+                      : undefined
+                  }
                   onReorder={
                     sortMode === 'number' && filteredChannels.length > 1
                       ? moveChannel
@@ -1671,6 +2167,19 @@ export function ChannelsMenu() {
 
       <ConfirmationDialog {...resetMappingsConfirm} />
       <ConfirmationDialog {...retryFailed} />
+      <ConfirmationDialog {...batchRemoveConfirm} />
+      <ConfirmationDialog {...sourceRemoveConfirm} />
+      <ConfirmationDialog {...sourceUnlinkConfirm} />
+      <CustomChannelModal
+        open={customChannelModal.isOpen}
+        onOpenChange={(open) => {
+          if (open) customChannelModal.open();
+          else customChannelModal.close();
+        }}
+        groups={knownGroups}
+        epgSources={inventoryEpgSources}
+        onCreate={createCustomChannel}
+      />
       <ChannelMappingModal
         channel={mappingChannel}
         loadingSources={alternativesQuery.isFetching}

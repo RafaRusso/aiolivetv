@@ -9,7 +9,15 @@ export const LEGACY_ERROR_META_ID_PREFIX = 'aiostreamserror';
 export const SPORTS_CATALOG_PREFIX = 'aiolivetv-sports-';
 export const SPORTS_CATALOG_CACHE_SECONDS = 60;
 export const CHANNEL_ID_PREFIX = 'aiolivetv:';
+export const CUSTOM_CHANNEL_ID_PREFIX = 'aiolivetv:custom:';
 const EXTERNAL_CHANNEL_PREFIX = CHANNEL_ID_PREFIX + 'ext:';
+
+export function isCustomChannelId(id: string): boolean {
+  return (
+    id.startsWith(CUSTOM_CHANNEL_ID_PREFIX) &&
+    id.length > CUSTOM_CHANNEL_ID_PREFIX.length
+  );
+}
 
 // Builtins already own their IDs. External IDs are opaque and case sensitive.
 // Include the configured instance so identical IDs from different sources do not collide.

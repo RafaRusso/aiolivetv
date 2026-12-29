@@ -24,6 +24,7 @@ import { getAddonName } from '../utils/general.js';
 import { Wrapper } from './wrapper.js';
 import {
   externalChannelSource,
+  isCustomChannelId,
   publicChannelId,
   LIVE_TV_MERGED_CATALOG_ID,
   SPORTS_EVENT_PREFIX,
@@ -85,6 +86,7 @@ import {
   getChannelMapping,
   getEffectiveChannelGroup,
   isChannelAddonEnabled,
+  isCustomChannelMapping,
   isLiveChannelVisible,
   isLiveChannelType,
   isManualStreamSource,
@@ -321,6 +323,16 @@ function collectLiveChannelMetaCandidates(
       }
     }
   };
+
+  if (isCustomChannelId(channelId) || isCustomChannelMapping(channelMapping)) {
+    if (channelMapping?.epgSource) {
+      addCandidates(
+        channelMapping.epgSource.channelId,
+        channelMapping.epgSource.addonId
+      );
+    }
+    return [...candidates.values()];
+  }
 
   if (channelMapping?.epgSource) {
     addCandidates(
@@ -867,7 +879,10 @@ async function resolveLiveStreamFetchPlan(
     if (addon) addAddon(addon, mappedId);
   }
 
-  if (addons.length === 0) {
+  const isCustomChannel =
+    isCustomChannelId(channelId) || isCustomChannelMapping(channelMapping);
+
+  if (addons.length === 0 && !isCustomChannel) {
     const preparedCanonical = prepareChannelMatchCandidate(canonical);
     const limit = pLimit(LIVE_STREAM_RESOLUTION_CONCURRENCY);
     const resolved = await Promise.all(
@@ -1328,7 +1343,10 @@ export async function getMeta(
       { type, reason: 'unsupported_id' },
       'no supported addon found for meta request'
     );
-    if (!channelMapping?.name?.trim())
+    if (
+      !channelMapping?.name?.trim() &&
+      !isCustomChannelMapping(channelMapping)
+    )
       return { success: false, data: null, errors: [] };
   }
 
@@ -1444,15 +1462,21 @@ export async function getMeta(
     }
   }
 
-  if (isLiveChannel && channelMapping?.name?.trim()) {
+  if (
+    isLiveChannel &&
+    channelMapping &&
+    (channelMapping.name?.trim() || isCustomChannelMapping(channelMapping))
+  ) {
     const group = getEffectiveChannelGroup(ctx.userData, channelId);
+    const poster = channelMapping.poster?.trim() || undefined;
     return {
       success: true,
       data: {
         id: channelId,
-        type,
-        name: channelMapping.name.trim(),
-        poster: channelMapping.poster,
+        type: constants.TV_TYPE,
+        name: channelMapping.name?.trim() || channelId,
+        poster,
+        logo: poster,
         genres: group ? [group] : undefined,
         videos: [],
         behaviorHints: { defaultVideoId: channelId, hasScheduledVideos: false },

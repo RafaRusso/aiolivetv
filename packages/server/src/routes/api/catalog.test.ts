@@ -1079,6 +1079,164 @@ describe('Channels prepared matching', () => {
     expect(fixture.truncated).toBe(false);
     expect(fixture.matchingTruncated).toBe(true);
   });
+
+  it('preserves custom channels with 0 streams and with manual streams on refresh+autoMatch without generating automatic suggestions', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/catalogs', catalogApi);
+    server = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server!.once('listening', resolve));
+    const address = server.address() as { port: number };
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/catalogs/channels`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          refresh: true,
+          autoMatch: true,
+          userData: {
+            presets: [
+              {
+                instanceId: 'guide-preset',
+                enabled: true,
+                type: 'xmltv',
+                options: {},
+              },
+              {
+                instanceId: 'streams-preset',
+                enabled: true,
+                type: 'm3u',
+                options: {},
+              },
+            ],
+            channelMappings: [
+              {
+                id: 'aiolivetv:custom:empty',
+                custom: true,
+                name: 'BBC News',
+                group: 'Custom Group',
+                streams: [],
+              },
+              {
+                id: 'aiolivetv:custom:manual',
+                custom: true,
+                canonicalAddonId: 'manual',
+                name: 'HBO West',
+                poster: 'https://cdn.example/hbo.png',
+                group: 'Movies',
+                streams: [
+                  {
+                    addonId: 'manual',
+                    channelId: 'manual:hbo',
+                    url: 'https://live.example/hbo.m3u8',
+                    name: 'HBO Manual FHD',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      success: boolean;
+      data: {
+        channels: Array<{
+          id: string;
+          name: string;
+          canonicalAddonId: string;
+          sourceName?: string;
+          custom?: boolean;
+          group?: string;
+          mappings: Array<{ addonId: string; channelId: string; url?: string }>;
+        }>;
+      };
+    };
+    expect(body.success).toBe(true);
+
+    const emptyCustom = body.data.channels.find(
+      (c) => c.id === 'aiolivetv:custom:empty'
+    );
+    expect(emptyCustom).toMatchObject({
+      id: 'aiolivetv:custom:empty',
+      name: 'BBC News',
+      canonicalAddonId: 'manual',
+      sourceName: 'Custom',
+      custom: true,
+      group: 'Custom Group',
+      mappings: [],
+    });
+
+    const manualCustom = body.data.channels.find(
+      (c) => c.id === 'aiolivetv:custom:manual'
+    );
+    expect(manualCustom).toMatchObject({
+      id: 'aiolivetv:custom:manual',
+      name: 'HBO West',
+      canonicalAddonId: 'manual',
+      sourceName: 'Custom',
+      custom: true,
+      group: 'Movies',
+    });
+    expect(manualCustom?.mappings).toHaveLength(1);
+    expect(manualCustom?.mappings[0]).toMatchObject({
+      addonId: 'manual',
+      channelId: 'manual:hbo',
+      url: 'https://live.example/hbo.m3u8',
+    });
+  });
+
+  it('preserves custom channels on refresh+autoMatch even with zero presets', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/catalogs', catalogApi);
+    server = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server!.once('listening', resolve));
+    const address = server.address() as { port: number };
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/catalogs/channels`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          refresh: true,
+          autoMatch: true,
+          userData: {
+            presets: [],
+            channelMappings: [
+              {
+                id: 'aiolivetv:custom:solo',
+                custom: true,
+                name: 'Solo Channel',
+                streams: [],
+              },
+            ],
+          },
+        }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      success: boolean;
+      data: { channels: Array<Record<string, unknown>> };
+    };
+    expect(body.success).toBe(true);
+    expect(body.data.channels).toHaveLength(1);
+    expect(body.data.channels[0]).toMatchObject({
+      id: 'aiolivetv:custom:solo',
+      name: 'Solo Channel',
+      canonicalAddonId: 'manual',
+      sourceName: 'Custom',
+      custom: true,
+      mappings: [],
+    });
+  });
 });
 
 describe('TMDB language configuration', () => {

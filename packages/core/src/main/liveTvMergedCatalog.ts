@@ -42,7 +42,8 @@ export function findSourceCatalog(
 export function buildLiveTvMergedCatalog(
   catalogs: Manifest['catalogs'],
   name: string,
-  catalogModifications?: CatalogModification[]
+  catalogModifications?: CatalogModification[],
+  hasCustomChannels = false
 ): MergedCatalog | undefined {
   const tvCatalogs = catalogs.filter((catalog) => {
     if (catalog.type !== TV_TYPE) return false;
@@ -53,7 +54,7 @@ export function buildLiveTvMergedCatalog(
     );
     return modification?.enabled !== false;
   });
-  if (tvCatalogs.length === 0) return undefined;
+  if (tvCatalogs.length === 0 && !hasCustomChannels) return undefined;
   return {
     id: LIVE_TV_MERGED_CATALOG_ID,
     name,

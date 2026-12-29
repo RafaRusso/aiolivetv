@@ -4,8 +4,11 @@ import type {
   ChannelsResponse,
   RemovedChannelInfo,
 } from '@/lib/api';
+import { CUSTOM_CHANNEL_ID_PREFIX, isCustomChannelId } from '@/lib/identity';
 import type { UserData } from '@aiolivetv/core';
 import equal from 'fast-deep-equal';
+
+export { CUSTOM_CHANNEL_ID_PREFIX, isCustomChannelId };
 
 type ChannelMapping = NonNullable<UserData['channelMappings']>[number];
 
@@ -134,14 +137,52 @@ export function compareChannelScans(
   };
 }
 
+export function isCustomChannel(
+  channel: Pick<ChannelInfo, 'id' | 'custom'>
+) {
+  return Boolean(channel.custom || isCustomChannelId(channel.id));
+}
+
+export function createCustomChannelId(existingIds?: ReadonlySet<string>) {
+  const generateSuffix = () => {
+    if (
+      typeof globalThis.crypto !== 'undefined' &&
+      typeof globalThis.crypto.randomUUID === 'function'
+    ) {
+      return globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+    }
+    return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`.slice(
+      -8
+    );
+  };
+  let candidate = `${CUSTOM_CHANNEL_ID_PREFIX}${generateSuffix()}`;
+  while (existingIds?.has(candidate)) {
+    candidate = `${CUSTOM_CHANNEL_ID_PREFIX}${generateSuffix()}`;
+  }
+  return candidate;
+}
+
 export function matchesChannelFilters(
   channel: ChannelInfo,
-  filters: { group: string; country: string; language: string }
+  filters: {
+    group: string;
+    country: string;
+    language: string;
+    source?: string;
+  }
 ) {
   return (
     (!filters.group || channel.group === filters.group) &&
     (!filters.country || channel.country === filters.country) &&
-    (!filters.language || channel.language === filters.language)
+    (!filters.language || channel.language === filters.language) &&
+    (!filters.source ||
+      channel.canonicalAddonId === filters.source ||
+      channel.mappings.some(
+        (mapping) =>
+          mapping.addonId === filters.source &&
+          (!isChannelSuggestion(mapping.confidence) ||
+            isVisibleChannelSuggestion(mapping.confidence))
+      ))
   );
 }
 
@@ -164,7 +205,7 @@ export function clearAutomaticChannelMappings(
 
 export type ChannelMappingProjectionCache = WeakMap<
   ChannelInfo,
-  { customized: boolean; mapping: ChannelMapping | undefined }
+  { customized: boolean; custom?: boolean; mapping: ChannelMapping | undefined }
 >;
 
 export function buildVisibleChannelMappings(
@@ -178,7 +219,11 @@ export function buildVisibleChannelMappings(
   const result: ChannelMapping[] = [];
   for (const channel of channels) {
     const existing = byId.get(channel.id);
+    const isCustom = Boolean(
+      channel.custom || existing?.custom || isCustomChannelId(channel.id)
+    );
     const customized = Boolean(
+      isCustom ||
       customizedIds.has(channel.id) ||
       existing?.name ||
       existing?.poster ||
@@ -186,7 +231,11 @@ export function buildVisibleChannelMappings(
       (channel.group && channel.group !== channel.sourceGroup)
     );
     let projection = cache.get(channel);
-    if (!projection || projection.customized !== customized) {
+    if (
+      !projection ||
+      projection.customized !== customized ||
+      Boolean(projection.custom) !== isCustom
+    ) {
       const streams = channel.mappings
         .filter((mapping) => !isChannelSuggestion(mapping.confidence))
         .map((mapping) => ({
@@ -203,7 +252,9 @@ export function buildVisibleChannelMappings(
         : undefined;
       projection = {
         customized,
+        custom: isCustom,
         mapping:
+          !isCustom &&
           channel.enabled &&
           streams.length === 0 &&
           !rejectedStreams &&
@@ -212,7 +263,10 @@ export function buildVisibleChannelMappings(
             ? undefined
             : {
                 id: channel.id,
-                canonicalAddonId: channel.canonicalAddonId,
+                ...(isCustom ? { custom: true as const } : {}),
+                canonicalAddonId: isCustom
+                  ? MANUAL_STREAM_ADDON_ID
+                  : channel.canonicalAddonId,
                 ...(channel.epgSource ? { epgSource: channel.epgSource } : {}),
                 ...(channel.epgSource && channel.epgMode
                   ? {
@@ -335,11 +389,177 @@ export function getMappingStats(channel: ChannelInfo) {
 }
 
 export function getChannelSourceLabel(channel: ChannelInfo) {
+  if (isCustomChannel(channel)) return 'Custom';
   if (channel.sourceName?.trim()) return channel.sourceName.trim();
   const canonical = channel.mappings.find(
     (mapping) => mapping.addonId === channel.canonicalAddonId
   );
   return canonical?.addonName ?? channel.mappings[0]?.addonName ?? 'Other';
+}
+
+export type KnownChannelSource = {
+  id: string;
+  label: string;
+  channelCount: number;
+  streamCount: number;
+  isCustom: boolean;
+};
+
+export function getKnownChannelSources(
+  channels: ChannelInfo[],
+  sources?: ChannelSourceDiagnostic[]
+): KnownChannelSource[] {
+  const diagnosticNames = new Map(
+    (sources ?? []).map((source) => [source.instanceId, source.name])
+  );
+  const byId = new Map<string, KnownChannelSource>();
+  const ensure = (id: string, label: string, isCustom = false) => {
+    const existing = byId.get(id);
+    if (existing) {
+      if (isCustom) {
+        existing.isCustom = true;
+        existing.label = 'Custom';
+      } else if (
+        (!existing.label || existing.label === id || existing.label === 'Other') &&
+        label
+      ) {
+        existing.label = label;
+      }
+      return existing;
+    }
+    const created: KnownChannelSource = {
+      id,
+      label: isCustom ? 'Custom' : label || id,
+      channelCount: 0,
+      streamCount: 0,
+      isCustom,
+    };
+    byId.set(id, created);
+    return created;
+  };
+
+  for (const channel of channels) {
+    const custom = isCustomChannel(channel);
+    const canonicalId = custom
+      ? MANUAL_STREAM_ADDON_ID
+      : channel.canonicalAddonId;
+    if (canonicalId) {
+      const canonicalLabel = custom
+        ? 'Custom'
+        : channel.sourceName?.trim() ||
+          diagnosticNames.get(canonicalId) ||
+          getChannelSourceLabel(channel);
+      const entry = ensure(canonicalId, canonicalLabel, custom);
+      entry.channelCount += 1;
+    }
+    for (const mapping of channel.mappings) {
+      if (
+        isChannelSuggestion(mapping.confidence) &&
+        !isVisibleChannelSuggestion(mapping.confidence)
+      ) {
+        continue;
+      }
+      const mappingLabel =
+        mapping.addonId === MANUAL_STREAM_ADDON_ID
+          ? mapping.addonName || 'Manual HLS'
+          : mapping.addonName ||
+            diagnosticNames.get(mapping.addonId) ||
+            mapping.addonId;
+      const entry = ensure(mapping.addonId, mappingLabel);
+      if (mapping.canStream && !isChannelSuggestion(mapping.confidence)) {
+        entry.streamCount += 1;
+      }
+    }
+  }
+
+  return [...byId.values()].sort((left, right) =>
+    left.label.localeCompare(right.label, undefined, { sensitivity: 'base' })
+  );
+}
+
+export function formatChannelSourceOption(source: KnownChannelSource) {
+  const parts: string[] = [];
+  if (source.channelCount > 0) {
+    parts.push(`${source.channelCount} ch`);
+  }
+  if (source.streamCount > 0) {
+    parts.push(
+      `${source.streamCount} ${source.streamCount === 1 ? 'stream' : 'streams'}`
+    );
+  }
+  return parts.length > 0 ? `${source.label} (${parts.join(' · ')})` : source.label;
+}
+
+export function bulkSetChannelsEnabled(
+  channels: ChannelInfo[],
+  channelIds: ReadonlySet<string>,
+  enabled: boolean
+): ChannelInfo[] {
+  if (channelIds.size === 0) return channels;
+  let changed = false;
+  const next = channels.map((channel) => {
+    if (!channelIds.has(channel.id) || channel.enabled === enabled) {
+      return channel;
+    }
+    changed = true;
+    return { ...channel, enabled };
+  });
+  return changed ? next : channels;
+}
+
+export function bulkSetSourceStreamsEnabled(
+  channels: ChannelInfo[],
+  addonId: string,
+  enabled: boolean,
+  channelIds?: ReadonlySet<string>
+): ChannelInfo[] {
+  if (!addonId || (channelIds && channelIds.size === 0)) return channels;
+  let anyChanged = false;
+  const next = channels.map((channel) => {
+    if (channelIds && !channelIds.has(channel.id)) return channel;
+    let channelChanged = false;
+    const nextMappings = channel.mappings.map((mapping) => {
+      if (
+        mapping.addonId !== addonId ||
+        !mapping.canStream ||
+        isChannelSuggestion(mapping.confidence) ||
+        mapping.enabled === enabled
+      ) {
+        return mapping;
+      }
+      channelChanged = true;
+      return { ...mapping, enabled };
+    });
+    if (!channelChanged) return channel;
+    anyChanged = true;
+    return { ...channel, mappings: nextMappings };
+  });
+  return anyChanged ? next : channels;
+}
+
+export function bulkUnlinkSourceStreams(
+  channels: ChannelInfo[],
+  addonId: string,
+  channelIds?: ReadonlySet<string>
+): ChannelInfo[] {
+  if (!addonId || (channelIds && channelIds.size === 0)) return channels;
+  let anyChanged = false;
+  const next = channels.map((channel) => {
+    if (channelIds && !channelIds.has(channel.id)) return channel;
+    const targets = channel.mappings.filter(
+      (mapping) =>
+        mapping.addonId === addonId && canUnlinkChannelStream(channel, mapping)
+    );
+    if (targets.length === 0) return channel;
+    let updated = channel;
+    for (const target of targets) {
+      updated = unlinkChannelStream(updated, target.addonId, target.channelId);
+    }
+    if (updated === channel) return channel;
+    anyChanged = true;
+    return updated;
+  });
+  return anyChanged ? next : channels;
 }
 
 export type ChannelSortMode = 'alphabetical' | 'source' | 'number';
@@ -431,13 +651,21 @@ export function isManualStreamMapping(mapping: {
   return Boolean(mapping.url) || mapping.addonId === MANUAL_STREAM_ADDON_ID;
 }
 
-export function isValidStreamUrl(url: string) {
+export function isValidHttpUrl(url: string) {
   try {
     const parsed = new URL(url.trim());
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';
   } catch {
     return false;
   }
+}
+
+export function isValidStreamUrl(url: string) {
+  return isValidHttpUrl(url);
+}
+
+export function isValidPosterUrl(url: string) {
+  return isValidHttpUrl(url);
 }
 
 function compareChannelsByNumber(a: ChannelInfo, b: ChannelInfo) {

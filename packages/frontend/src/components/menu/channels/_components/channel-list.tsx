@@ -20,7 +20,7 @@ import type { ChannelListItemProps } from './channel-list-item';
 
 type Row<T> =
   | { key: string; channel: T }
-  | { key: string; source: string; count: number };
+  | { key: string; source: string; items: T[] };
 
 export function ChannelList<
   T extends { id: string; name: string; canonicalAddonId?: string },
@@ -29,6 +29,7 @@ export function ChannelList<
   groups = null,
   resetKey,
   renderChannel,
+  renderSourceHeader,
   onReorder,
 }: {
   channels: T[];
@@ -39,6 +40,7 @@ export function ChannelList<
     rowProps: ChannelListItemProps['rowProps'],
     sortableId?: string
   ) => React.ReactNode;
+  renderSourceHeader?: (source: string, items: T[]) => React.ReactNode;
   onReorder?: (from: number, to: number) => void;
 }) {
   const scrollRef = React.useRef<HTMLDivElement>(null);
@@ -57,7 +59,7 @@ export function ChannelList<
     });
     return groups
       ? groups.flatMap(([source, items]) => [
-          { key: 'source:' + source, source, count: items.length },
+          { key: 'source:' + source, source, items },
           ...items.map(channelRow),
         ])
       : channels.map(channelRow);
@@ -70,7 +72,8 @@ export function ChannelList<
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     getItemKey: (index) => rows[index].key,
-    estimateSize: (index) => ('channel' in rows[index] ? 66 : 36),
+    estimateSize: (index) =>
+      'channel' in rows[index] ? 66 : renderSourceHeader ? 44 : 36,
     overscan: 8,
     // Keep focused and dragged rows mounted when they leave the viewport.
     rangeExtractor: (range) => {
@@ -113,9 +116,13 @@ export function ChannelList<
             )
           ) : (
             <li key={row.key} {...rowProps}>
-              <p className="px-1 py-2 text-xs font-semibold text-[--muted]">
-                {row.source} ({row.count})
-              </p>
+              {renderSourceHeader ? (
+                renderSourceHeader(row.source, row.items)
+              ) : (
+                <p className="px-1 py-2 text-xs font-semibold text-[--muted]">
+                  {row.source} ({row.items.length})
+                </p>
+              )}
             </li>
           );
         })}

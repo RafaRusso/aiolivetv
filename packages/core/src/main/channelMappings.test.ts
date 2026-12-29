@@ -10,14 +10,19 @@ import {
   getEffectiveChannelGroup,
   getPreparedChannelMatchConfidence,
   getChannelMatchConfidence,
+  getVisibleCustomChannelMappings,
   prepareChannelMatchCandidate,
+  isCustomChannelMapping,
   isLiveChannelVisible,
   isChannelAddonEnabled,
   MANUAL_STREAM_ADDON_ID,
   sortLiveCatalogItems,
 } from './channelMappings.js';
 import type { UserData } from '../db/index.js';
-import { ChannelMapping } from '../db/channelMapping.js';
+import {
+  ChannelMapping,
+  ChannelStreamSource,
+} from '../db/channelMapping.js';
 
 const baseUserData = { uuid: 'test' } as UserData;
 
@@ -550,5 +555,125 @@ describe('buildManualParsedStreams', () => {
 
     expect(streams[0].parsedFile?.resolution).toBe('1080p');
     expect(streams[0].notWebReady).toBeUndefined();
+  });
+});
+
+describe('custom channel mapping helpers', () => {
+  it('parses custom boolean on ChannelMapping schema', () => {
+    const parsed = ChannelMapping.parse({
+      id: 'aiolivetv:custom:abc',
+      custom: true,
+      canonicalAddonId: MANUAL_STREAM_ADDON_ID,
+      name: 'Meu Canal',
+    });
+    expect(parsed.custom).toBe(true);
+    expect(parsed.canonicalAddonId).toBe('manual');
+  });
+
+  it.each([
+    'http://live.example/stream.m3u8',
+    'https://live.example:8443/stream.m3u8?token=abc',
+  ])('accepts http(s) URL in ChannelStreamSource.url and ChannelMapping.poster: %s', (url) => {
+    expect(
+      ChannelStreamSource.safeParse({
+        addonId: MANUAL_STREAM_ADDON_ID,
+        channelId: 'manual:1',
+        url,
+      }).success
+    ).toBe(true);
+    expect(
+      ChannelMapping.safeParse({
+        id: 'aiolivetv:custom:abc',
+        custom: true,
+        poster: url,
+      }).success
+    ).toBe(true);
+  });
+
+  it('keeps ChannelMapping.poster compatible with empty string and undefined', () => {
+    expect(
+      ChannelMapping.safeParse({
+        id: 'aiolivetv:custom:abc',
+        poster: '',
+      }).success
+    ).toBe(true);
+    expect(
+      ChannelMapping.safeParse({
+        id: 'aiolivetv:custom:abc',
+        poster: '   ',
+      }).success
+    ).toBe(true);
+    expect(
+      ChannelMapping.safeParse({
+        id: 'aiolivetv:custom:abc',
+      }).success
+    ).toBe(true);
+  });
+
+  it.each([
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'data:image/svg+xml,<svg/>',
+    'file:///etc/passwd',
+    'ftp://example.com/stream.m3u8',
+    'http:example.com/no-slashes',
+    'not-a-url',
+  ])('rejects non-http(s) URL in ChannelStreamSource.url and ChannelMapping.poster: %s', (badUrl) => {
+    expect(
+      ChannelStreamSource.safeParse({
+        addonId: MANUAL_STREAM_ADDON_ID,
+        channelId: 'manual:1',
+        url: badUrl,
+      }).success
+    ).toBe(false);
+    expect(
+      ChannelMapping.safeParse({
+        id: 'aiolivetv:custom:abc',
+        custom: true,
+        poster: badUrl,
+      }).success
+    ).toBe(false);
+  });
+
+  it('identifies custom channel mappings by flag or id prefix', () => {
+    expect(
+      isCustomChannelMapping({ id: 'aiolivetv:custom:abc' })
+    ).toBe(true);
+    expect(
+      isCustomChannelMapping({ id: 'aiolivetv:legacy', custom: true })
+    ).toBe(true);
+    expect(
+      isCustomChannelMapping({ id: 'aiolivetv:globo', custom: false })
+    ).toBe(false);
+    expect(isCustomChannelMapping(undefined)).toBe(false);
+    expect(isCustomChannelMapping(null)).toBe(false);
+  });
+
+  it('returns only visible deduplicated custom channel mappings', () => {
+    const visible = getVisibleCustomChannelMappings({
+      channelMappings: [
+        { id: 'aiolivetv:globo', name: 'Globo' },
+        { id: 'aiolivetv:custom:one', custom: true, name: 'One' },
+        {
+          id: 'aiolivetv:custom:disabled',
+          custom: true,
+          enabled: false,
+          name: 'Disabled',
+        },
+        {
+          id: 'aiolivetv:custom:hidden',
+          custom: true,
+          hidden: true,
+          name: 'Hidden',
+        },
+        { id: 'aiolivetv:custom:one', custom: true, name: 'Duplicate One' },
+        { id: 'aiolivetv:custom:two', name: 'By Prefix' },
+      ],
+    });
+    expect(visible.map((m) => m.id)).toEqual([
+      'aiolivetv:custom:one',
+      'aiolivetv:custom:two',
+    ]);
   });
 });

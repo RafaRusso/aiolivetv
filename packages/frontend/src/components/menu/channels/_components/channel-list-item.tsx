@@ -210,7 +210,16 @@ export function ChannelListItem({
           >
             {channel.name}
           </p>
-          <ProviderChip label={sourceLabel} />
+          {channel.custom ? (
+            <span
+              title="Custom channel"
+              className="flex-shrink-0 rounded-full border border-purple-500/30 bg-purple-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-purple-300"
+            >
+              Custom
+            </span>
+          ) : (
+            <ProviderChip label={sourceLabel} />
+          )}
         </div>
         {channel.group ? (
           <span className="hidden max-w-[8rem] flex-shrink-0 truncate rounded-full bg-[--subtle] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[--muted] sm:inline">

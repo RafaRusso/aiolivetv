@@ -15,6 +15,7 @@ import { getAddonName } from '../utils/general.js';
 import type { Addon, Resource } from '../db/index.js';
 import type { AIOStreamsContext } from './types.js';
 import { CHANNEL_ID_PREFIX } from '../builtins/live-tv/shared.js';
+import { getVisibleCustomChannelMappings } from './channelMappings.js';
 import {
   addLiveTvChannelMappingGenreOptions,
   buildLiveTvMergedCatalog,
@@ -465,10 +466,13 @@ export function buildResources(ctx: AIOStreamsContext): void {
     }
   }
 
+  const hasCustomChannels =
+    getVisibleCustomChannelMappings(ctx.userData).length > 0;
   const liveTvMerged = buildLiveTvMergedCatalog(
     ctx.finalCatalogs,
     ctx.userData.addonName || appConfig.branding.addonName,
-    ctx.userData.catalogModifications
+    ctx.userData.catalogModifications,
+    hasCustomChannels
   );
   if (liveTvMerged) {
     ctx.userData.mergedCatalogs = [
@@ -519,6 +523,13 @@ export function buildResources(ctx: AIOStreamsContext): void {
         !mergedExtras.some((extra) => extra.name === 'skip')
       ) {
         mergedExtras.push({ name: 'skip' });
+      }
+      if (
+        isLiveTvMergedCatalogId(mc.id) &&
+        hasCustomChannels &&
+        !mergedExtras.some((extra) => extra.name === 'search')
+      ) {
+        mergedExtras.push({ name: 'search' });
       }
       if (isLiveTvMergedCatalogId(mc.id)) {
         addLiveTvChannelMappingGenreOptions(
@@ -649,6 +660,8 @@ function normalizeLiveTvManifest(ctx: AIOStreamsContext): void {
     (addon) =>
       addon.preset.type === 'sports' && ctx.manifests[addon.instanceId!]
   );
+  const hasCustomChannels =
+    getVisibleCustomChannelMappings(ctx.userData).length > 0;
   const catalogName =
     ctx.userData.addonName?.trim() ||
     appConfig.branding.addonName ||
@@ -662,10 +675,17 @@ function normalizeLiveTvManifest(ctx: AIOStreamsContext): void {
   });
 
   for (const resourceName of ['catalog', 'meta', 'stream'] as const) {
-    const resource = ctx.finalResources.find(
+    let resource = ctx.finalResources.find(
       (entry) => entry.name === resourceName
     );
-    if (!resource) continue;
+    if (!resource) {
+      if (!hasCustomChannels) continue;
+      resource = {
+        name: resourceName,
+        types: [constants.TV_TYPE],
+      };
+      ctx.finalResources.push(resource);
+    }
     resource.types = [constants.TV_TYPE];
     resource.idPrefixes =
       sportsEnabled && resourceName !== 'catalog'

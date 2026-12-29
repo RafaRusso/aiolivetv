@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CUSTOM_CHANNEL_ID_PREFIX,
   LIVE_TV_MERGED_CATALOG_ID,
   createErrorMetaId,
   errorMetaPayload,
+  isCustomChannelId,
   isErrorMetaId,
   isLiveTvMergedCatalogId,
   isMergedCatalogId,
@@ -43,5 +45,13 @@ describe('identity', () => {
     });
     expect(config.catalogModifications[0].id).toBe(LIVE_TV_MERGED_CATALOG_ID);
     expect(config.mergedCatalogs[0].id).toBe('aiolivetv.merged.99');
+  });
+
+  it('recognises custom channel ids by prefix', () => {
+    expect(CUSTOM_CHANNEL_ID_PREFIX).toBe('aiolivetv:custom:');
+    expect(isCustomChannelId('aiolivetv:custom:caze-tv')).toBe(true);
+    expect(isCustomChannelId('aiolivetv:custom:')).toBe(false);
+    expect(isCustomChannelId('aiolivetv:globo')).toBe(false);
+    expect(isCustomChannelId('aiolivetv:ext:abc')).toBe(false);
   });
 });

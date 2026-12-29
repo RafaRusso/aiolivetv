@@ -1,9 +1,22 @@
 import { z } from 'zod';
 
+function isHttpUrl(value: string): boolean {
+  if (!/^https?:\/\//i.test(value)) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export const ChannelStreamSource = z.object({
   addonId: z.string().min(1),
   channelId: z.string().min(1),
-  url: z.string().url().optional(),
+  url: z
+    .string()
+    .refine(isHttpUrl, 'Stream URL must use http:// or https://')
+    .optional(),
   name: z.string().min(1).optional(),
   confidence: z.number().min(0).max(1).optional(),
   enabled: z.boolean().optional(),
@@ -18,6 +31,7 @@ export const ChannelStreamSource = z.object({
 
 export const ChannelMapping = z.object({
   id: z.string().min(1),
+  custom: z.boolean().optional(),
   canonicalAddonId: z.string().min(1).optional(),
   epgSource: z
     .object({
@@ -27,7 +41,13 @@ export const ChannelMapping = z.object({
     .optional(),
   enabled: z.boolean().optional(),
   name: z.string().min(1).optional(),
-  poster: z.string().optional(),
+  poster: z
+    .string()
+    .refine(
+      (value) => value.trim() === '' || isHttpUrl(value.trim()),
+      'Poster URL must use http:// or https://'
+    )
+    .optional(),
   epgMode: z.enum(['strict', 'fallback', 'merge']).optional(),
   epgFallbackSources: z
     .array(

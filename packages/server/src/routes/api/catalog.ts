@@ -24,6 +24,7 @@ import {
   addonProvidesResource,
   decodeHtmlEntities,
   MANUAL_STREAM_ADDON_ID,
+  isCustomChannelMapping,
   isManualStreamSource,
   isLiveChannelType,
   isSportsCatalogId,
@@ -545,6 +546,7 @@ router.post(
         name: string;
         poster?: string | null;
         canonicalAddonId: string;
+        custom?: boolean;
         enabled: boolean;
         epgProvider: boolean;
         group?: string;
@@ -1367,21 +1369,27 @@ router.post(
                 : 'Stream was not returned by the source',
           });
         }
-        const canonical =
-          (configured.canonicalAddonId
-            ? candidates.get(
-                candidateKey(configured.canonicalAddonId, configured.id)
-              )
-            : undefined) ??
-          streamSources.find(({ candidate }) => candidate.id === configured.id)
-            ?.candidate;
-        if (!canonical && manualSources.length === 0) continue;
+        const isCustom = isCustomChannelMapping(configured);
+        const canonical = isCustom
+          ? undefined
+          : ((configured.canonicalAddonId
+              ? candidates.get(
+                  candidateKey(configured.canonicalAddonId, configured.id)
+                )
+              : undefined) ??
+            streamSources.find(({ candidate }) => candidate.id === configured.id)
+              ?.candidate);
+        if (!canonical && manualSources.length === 0 && !isCustom) continue;
         const channel: Channel = {
           id: configured.id,
           name: configured.name ?? canonical?.name ?? configured.id,
           poster: configured.poster ?? canonical?.poster,
-          canonicalAddonId:
-            configured.canonicalAddonId ?? canonical?.addonId ?? configured.id,
+          canonicalAddonId: isCustom
+            ? MANUAL_STREAM_ADDON_ID
+            : (configured.canonicalAddonId ??
+              canonical?.addonId ??
+              configured.id),
+          ...(isCustom ? { custom: true } : {}),
           enabled: configured.enabled !== false,
           epgProvider: canonical?.epgProvider === true,
           rejectedStreams: configured.rejectedStreams ?? [],
@@ -1406,10 +1414,11 @@ router.post(
             name: channel.name,
             poster: channel.poster,
             addonId: channel.canonicalAddonId,
-            addonName:
-              sources.get(channel.canonicalAddonId)?.name ??
-              aio.getAddon(channel.canonicalAddonId)?.name ??
-              'Channel',
+            addonName: isCustom
+              ? 'Custom'
+              : (sources.get(channel.canonicalAddonId)?.name ??
+                aio.getAddon(channel.canonicalAddonId)?.name ??
+                'Channel'),
             epgProvider: false,
             canStream: false,
             contributesChannels: true,
@@ -1465,6 +1474,7 @@ router.post(
             | undefined;
           if (await matchingCheckpoint()) {
             for (const channel of channels) {
+              if (channel.custom) continue;
               if (
                 channel.mappings.some(
                   (mapping) =>
@@ -1542,7 +1552,9 @@ router.post(
             id: mapping.id,
             name: mapping.name?.trim() || candidate?.name?.trim() || mapping.id,
             poster: mapping.poster || candidate?.poster || undefined,
-            sourceName: candidate?.addonName,
+            sourceName: isCustomChannelMapping(mapping)
+              ? 'Custom'
+              : candidate?.addonName,
           };
         })
         .sort((a, b) =>
@@ -1580,10 +1592,11 @@ router.post(
                       name: candidate.name,
                     }))
                 : [],
-              sourceName:
-                canonical.addonName ||
-                sources.get(channel.canonicalAddonId)?.name ||
-                undefined,
+              sourceName: channel.custom
+                ? 'Custom'
+                : canonical.addonName ||
+                  sources.get(channel.canonicalAddonId)?.name ||
+                  undefined,
               sourceGroup,
               country:
                 canonical.country ??
