@@ -44,6 +44,7 @@ vi.mock('../utils/index.js', async () => ({
   ExtrasParser: (await import('../utils/extras.js')).ExtrasParser,
   constants: await import('../utils/constants.js'),
   getSimpleTextHash: (value: string) => value,
+  unreachableReason: () => undefined,
   getTimeTakenSincePoint: () => '',
   createLogger: () => ({
     debug: vi.fn(),

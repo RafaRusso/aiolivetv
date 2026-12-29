@@ -5,11 +5,13 @@ import {
   MANUAL_STREAM_ADDON_ID,
   acceptAllSuggestionsInView,
   addPrimariesToChannelIds,
+  asChannelsResponse,
   buildVisibleChannelMappings,
   bulkSetChannelsEnabled,
   bulkSetSourceStreamsEnabled,
   bulkUnlinkSourceStreams,
   clearAutomaticChannelMappings,
+  compareChannelScans,
   countActiveChannelStreams,
   createChannelSourceResolver,
   createCustomChannelId,
@@ -1314,6 +1316,61 @@ describe('orphan source channels', () => {
       findOrphanSourceChannels(
         [channel],
         resolver([], { sources: [{ instanceId: 'a1b0f9e' }] })
+      )
+    ).toEqual([]);
+  });
+
+  it('B3: channels of a source that stopped responding are neither missing nor orphans and keep their saved mapping', () => {
+    const lost = channelFrom('a1b0f9e');
+    const kept = channelFrom('c2d0f9e');
+    const source = (instanceId: string) => ({
+      instanceId,
+      name: instanceId,
+      contributesChannels: true,
+      canStream: false,
+      epgProvider: false,
+      ok: true,
+      durationMs: 1,
+      fetchedAt: '2026-12-29T00:00:00.000Z',
+      channelCount: 1,
+      streamCount: 0,
+    });
+    const before = {
+      ...asChannelsResponse([lost, kept]),
+      sources: [source('a1b0f9e'), source('c2d0f9e')],
+    };
+    const after = {
+      ...asChannelsResponse([kept]),
+      sources: [
+        { ...source('a1b0f9e'), ok: false, truncated: true, issue: 'timeout' as const },
+        source('c2d0f9e'),
+      ],
+      scan: { durationMs: 7000, budgetMs: null, truncated: true },
+    };
+    expect(compareChannelScans(before, after)).toMatchObject({
+      removed: [],
+      incomplete: true,
+    });
+    const saved = {
+      id: lost.id,
+      canonicalAddonId: 'a1b0f9e',
+      enabled: true,
+      streams: [{ addonId: 'a1b0f9e', channelId: lost.id, confidence: 1 }],
+    };
+    expect(
+      buildVisibleChannelMappings(
+        after.channels,
+        [saved],
+        new Set(),
+        new WeakMap()
+      )
+    ).toContainEqual(saved);
+    expect(
+      findOrphanSourceChannels(
+        [saved],
+        resolver([preset('a1b', true), preset('c2d', true)], {
+          sources: after.sources,
+        })
       )
     ).toEqual([]);
   });

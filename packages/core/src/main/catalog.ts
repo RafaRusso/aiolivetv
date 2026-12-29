@@ -10,6 +10,7 @@ import {
   maskSensitiveInfo,
   constants,
   withTimeout,
+  unreachableReason,
 } from '../utils/index.js';
 import { Wrapper } from './wrapper.js';
 import { createPosterService } from '../poster/index.js';
@@ -293,7 +294,12 @@ export async function fetchRawCatalogItems(
   success: boolean;
   items: MetaPreview[];
   metasDetailed?: Meta[];
-  error?: { title: string; description: string; diagnostic?: XtreamDiagnostic };
+  error?: {
+    title: string;
+    description: string;
+    diagnostic?: XtreamDiagnostic;
+    unreachable?: 'timeout' | 'connection';
+  };
 }> {
   const addon = ctx.addons.find((a) => a.instanceId === addonInstanceId);
 
@@ -378,12 +384,14 @@ export async function fetchRawCatalogItems(
         : {}),
     };
   } catch (error) {
+    const unreachable = unreachableReason(error);
     return {
       success: false,
       items: [],
       error: {
         title: `[❌] ${addon.name}`,
         description: error instanceof Error ? error.message : String(error),
+        ...(unreachable ? { unreachable } : {}),
         ...(error instanceof XtreamProviderError
           ? { diagnostic: error.diagnostic }
           : {}),

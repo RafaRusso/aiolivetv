@@ -51,6 +51,10 @@ const MAX_STREAM_ONLY_CANDIDATES = 2_000;
 const MAX_CATALOG_PAGES = 2_500;
 const MAX_AUTO_MATCH_PAIRS = 5_000_000;
 const PAGE_OVERLAP = 10;
+const SOURCES_PER_SCAN = 4;
+// Together these stay within the 12 catalog requests core allows at once.
+const CATALOGS_PER_SOURCE = 3;
+const CONNECTION_RETRY_DELAY_MS = 300;
 const ONE_OFF_CATALOG =
   /(?:^|[^a-z])(?:events?|replays?|highlights?)(?:$|[^a-z])/i;
 
@@ -92,6 +96,9 @@ type SourceDiagnostic = {
   streamCount: number;
   programCount?: number;
   truncated?: boolean;
+  /** Catalogs this scan tried to list, and how many it could not finish. */
+  catalogCount?: number;
+  unreadCatalogs?: number;
   skippedCatalogs?: string[];
 };
 function classifySourceIssue(message: string) {
@@ -702,21 +709,26 @@ router.post(
           streamCount: 0,
         };
         const found: Candidate[] = [];
-        const foundKeys = new Set<string>();
+        const foundIds = new Set<string>();
         const errors: string[] = [];
         const skippedCatalogs: string[] = [];
-        const markTruncated = (code: string, reason: string) => {
+        const markTruncated = (code: string) => {
           stopReasons.add(code);
           scanTruncated = true;
           diagnostic.truncated = true;
-          errors.push(reason);
         };
         let stopped = false;
+        let unreachable = false;
+        const addonId = instanceId;
+        const readable: Array<{
+          catalog: (typeof manifest.catalogs)[number];
+          paginated: boolean;
+          sendDate: boolean;
+        }> = [];
 
         for (const catalog of manifest.catalogs.filter(
           (item) => isLiveChannelType(item.type) && !isSportsCatalogId(item.id)
         )) {
-          const addonId = instanceId;
           if (
             canStream &&
             !contributesChannels &&
@@ -725,16 +737,14 @@ router.post(
             skippedCatalogs.push(`${catalog.id} (one-off events)`);
             continue;
           }
-          const catalogId = `${addonId}.${catalog.id}`;
-          const paginated = catalogSupportsSkip(catalog.extra);
-          const catalogHasDate = catalog.extra?.some(
-            (extra) => extra.name === 'date'
-          );
+          const sendDate =
+            includeGuide &&
+            catalog.extra?.some((extra) => extra.name === 'date') === true;
           // The scanner only ever supplies `skip` (and `date` for XMLTV
           // guides). A catalog that requires anything else (a search term,
           // a genre) cannot be listed and would only burn a timeout.
           const supplied = new Set<string>(['skip']);
-          if (includeGuide && catalogHasDate) supplied.add('date');
+          if (sendDate) supplied.add('date');
           const missing = (catalog.extra ?? [])
             .filter((extra) => extra.isRequired && !supplied.has(extra.name))
             .map((extra) => extra.name);
@@ -742,6 +752,26 @@ router.post(
             skippedCatalogs.push(`${catalog.id} (needs ${missing.join(', ')})`);
             continue;
           }
+          readable.push({
+            catalog,
+            paginated: catalogSupportsSkip(catalog.extra),
+            sendDate,
+          });
+        }
+
+        type CatalogRead = {
+          pending: Map<string, Candidate>;
+          errors: string[];
+          stopError?: string;
+          programCount: number;
+        };
+        const readCatalog = async (
+          { catalog, paginated, sendDate }: (typeof readable)[number],
+          earlierCatalogs: Promise<void>
+        ): Promise<CatalogRead> => {
+          const catalogId = `${addonId}.${catalog.id}`;
+          const pending = new Map<string, Candidate>();
+          const read: CatalogRead = { pending, errors: [], programCount: 0 };
           const maxCandidates = alternativesFor
             ? Number.POSITIVE_INFINITY
             : contributesChannels
@@ -749,24 +779,22 @@ router.post(
               : MAX_STREAM_ONLY_CANDIDATES;
           let skip = 0;
           let page = 0;
-          let addonCandidateCount = 0;
+          let earlierMerged = false;
           let nextPageBoundary: number | undefined;
           let supportsOverlap = true;
           let largestPageSize = 0;
           const seenCatalogItems = new Set<string>();
           while (true) {
             if (res.destroyed) {
-              markTruncated(
-                'client_disconnected',
-                `${catalog.id}: channel scan cancelled`
-              );
+              markTruncated('client_disconnected');
+              read.stopError = `${catalog.id}: channel scan cancelled`;
               stopped = true;
               break;
             }
             page++;
             if (!alternativesFor && page > MAX_CATALOG_PAGES) {
-              markTruncated(
-                'pagination_limit',
+              markTruncated('pagination_limit');
+              read.errors.push(
                 `${catalog.id}: reached the ${MAX_CATALOG_PAGES} page scan limit; more channels may be available`
               );
               break;
@@ -774,20 +802,36 @@ router.post(
             const extras = [
               paginated ? `skip=${skip}` : undefined,
               addon.preset.type === 'xtream' ? 'limit=500' : undefined,
-              includeGuide && catalogHasDate ? `date=${todayUtc}` : undefined,
+              sendDate ? `date=${todayUtc}` : undefined,
             ]
               .filter(Boolean)
               .join('&');
-            const response = await fetchPageWithinBudget(
-              catalog.type,
-              catalogId,
-              extras || undefined
-            );
+            const fetchPage = () =>
+              fetchPageWithinBudget(
+                catalog.type,
+                catalogId,
+                extras || undefined
+              );
+            let response = await fetchPage();
+            // One dropped connection can be a hiccup; a timeout already waited.
+            if (
+              response !== 'deadline' &&
+              response.errors?.[0]?.unreachable === 'connection' &&
+              !unreachable
+            ) {
+              await withinScanBudget(
+                () =>
+                  new Promise((resolve) =>
+                    setTimeout(resolve, CONNECTION_RETRY_DELAY_MS)
+                  )
+              );
+              response = await fetchPage();
+            }
             if (response === 'deadline') {
               markTruncated(
-                res.destroyed ? 'client_disconnected' : 'source_scan_deadline',
-                `${catalog.id}: stopped at the ${Math.round((sourceScanDeadline - scanStartedAt) / 1000)}s scan time limit (page ${page})`
+                res.destroyed ? 'client_disconnected' : 'source_scan_deadline'
               );
+              read.stopError = `${catalog.id}: stopped at the ${Math.round((sourceScanDeadline - scanStartedAt) / 1000)}s scan time limit (page ${page})`;
               stopped = true;
               break;
             }
@@ -799,36 +843,45 @@ router.post(
                 /^404\s*-/.test(catalogErrorMessage(response))
               )
                 break;
-              errors.push(
+              // Later catalogs would only wait for the same silent source.
+              if (response.errors[0]?.unreachable) unreachable = true;
+              read.errors.push(
                 `${catalog.id}${page > 1 ? ` (page ${page})` : ''}: ${catalogErrorMessage(response)}`
               );
               break;
             }
             if (response.errors?.length) {
-              markTruncated(
-                'partial_source',
+              markTruncated('partial_source');
+              read.errors.push(
                 `${catalog.id}: ${catalogErrorMessage(response)}`
               );
             }
             const items = catalogPageItems(response);
+            if (
+              !earlierMerged &&
+              pending.size + items.length >= maxCandidates
+            ) {
+              // Channels already listed by an earlier catalog do not count
+              // towards this catalog's limit, so settle those first.
+              await earlierCatalogs;
+              earlierMerged = true;
+              for (const id of pending.keys())
+                if (foundIds.has(id)) pending.delete(id);
+            }
             let added = 0;
             for (const item of items) {
-              if (addonCandidateCount >= maxCandidates) break;
+              if (pending.size >= maxCandidates) break;
               if (seenCatalogItems.has(item.id)) continue;
               seenCatalogItems.add(item.id);
               added++;
               if (Array.isArray(item.videos) && item.videos.length > 0) {
-                diagnostic.programCount =
-                  (diagnostic.programCount ?? 0) + item.videos.length;
+                read.programCount += item.videos.length;
               }
-              const key = `${addonId}\0${item.id}`;
-              if (foundKeys.has(key)) continue;
-              foundKeys.add(key);
-              addonCandidateCount++;
+              if (earlierMerged && foundIds.has(item.id)) continue;
               const channelNumber = readChannelNumber(
                 (item as { channelNumber?: unknown }).channelNumber
               );
-              found.push({
+              pending.set(item.id, {
                 id: item.id,
                 name: decodeHtmlEntities(item.name ?? item.id),
                 poster: item.poster,
@@ -853,12 +906,12 @@ router.post(
               });
             }
             if (
-              addonCandidateCount >= maxCandidates ||
+              pending.size >= maxCandidates ||
               (!alternativesFor &&
                 skip + items.length >= MAX_CHANNELS_PER_CATALOG)
             ) {
-              markTruncated(
-                'candidate_limit',
+              markTruncated('candidate_limit');
+              read.errors.push(
                 `${catalog.id}: reached the ${maxCandidates} candidate scan limit; more channels may be available`
               );
               break;
@@ -885,7 +938,60 @@ router.post(
             nextPageBoundary = overlap ? skip + items.length : undefined;
             skip += items.length - overlap;
           }
-          if (stopped) break;
+          return read;
+        };
+
+        // Catalogs download side by side but merge in manifest order, so the
+        // channel list does not depend on which one answers first.
+        const mergeCatalog = (read: CatalogRead) => {
+          for (const [id, candidate] of read.pending) {
+            if (foundIds.has(id)) continue;
+            foundIds.add(id);
+            found.push(candidate);
+          }
+          errors.push(...read.errors);
+          if (!read.errors.length && !read.stopError) finishedCatalogs++;
+          if (read.stopError && !stopError) {
+            stopError = read.stopError;
+            errors.push(stopError);
+          }
+          if (read.programCount > 0) {
+            diagnostic.programCount =
+              (diagnostic.programCount ?? 0) + read.programCount;
+          }
+        };
+        let stopError: string | undefined;
+        let finishedCatalogs = 0;
+        let merged = Promise.resolve();
+        let nextCatalog = 0;
+        const catalogWorker = async () => {
+          while (nextCatalog < readable.length && !stopped && !unreachable) {
+            const reading = readCatalog(readable[nextCatalog++], merged);
+            merged = Promise.all([merged, reading]).then(([, read]) =>
+              mergeCatalog(read)
+            );
+            // Failures surface through `reading` or the final `merged` below.
+            merged.catch(() => undefined);
+            await reading;
+          }
+        };
+        await Promise.all(
+          Array.from(
+            { length: Math.min(CATALOGS_PER_SOURCE, readable.length) },
+            catalogWorker
+          )
+        );
+        await merged;
+        diagnostic.catalogCount = readable.length;
+        diagnostic.unreadCatalogs = readable.length - finishedCatalogs;
+        if (unreachable) {
+          markTruncated('source_unreachable');
+          const unread = readable.length - nextCatalog;
+          if (unread > 0) {
+            errors.push(
+              `source stopped responding; ${unread} more catalog${unread === 1 ? ' was' : 's were'} not read`
+            );
+          }
         }
         if (errors.length > 0) {
           diagnostic.ok = false;
@@ -960,7 +1066,10 @@ router.post(
         };
         // Preserve source order regardless of completion order.
         await Promise.all(
-          Array.from({ length: Math.min(4, addons.length) }, worker)
+          Array.from(
+            { length: Math.min(SOURCES_PER_SCAN, addons.length) },
+            worker
+          )
         );
         return results;
       };

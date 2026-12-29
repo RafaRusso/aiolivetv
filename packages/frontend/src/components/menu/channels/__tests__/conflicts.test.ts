@@ -19,10 +19,13 @@ import {
   isVisibleChannelSuggestion,
   normalizeChannelGroup,
   compareChannelScans,
+  restoreIncompleteSourceMappings,
+  unreadCatalogsNote,
   matchesChannelFilters,
   moveChannelInOrder,
   sortChannels,
 } from '../utils';
+import { publicChannelId } from '../../../../../../core/src/utils/identity';
 
 describe('clearAutomaticChannelMappings', () => {
   it('keeps a catalog channel playable through its own provider', () => {
@@ -708,5 +711,258 @@ describe('getRemovedChannels', () => {
         sourceName: 'Claro TV',
       },
     ]);
+  });
+});
+
+describe('restoreIncompleteSourceMappings', () => {
+  // Real addon IDs: preset ID plus four hash digits.
+  const GUIDE = 'g1d0a1b';
+  const STREAMS = 's7r2c3d';
+  const OTHER = 'o9t4e5f';
+  type Source = ReturnType<typeof asChannelsResponse>['sources'][number];
+  const source = (instanceId: string, over: Partial<Source> = {}): Source => ({
+    instanceId,
+    presetId: instanceId.slice(0, 3),
+    name: instanceId,
+    contributesChannels: instanceId === GUIDE,
+    canStream: instanceId !== GUIDE,
+    epgProvider: false,
+    ok: true,
+    durationMs: 1,
+    fetchedAt: '2026-12-29T12:00:00Z',
+    channelCount: 1,
+    streamCount: 1,
+    ...over,
+  });
+  const silent = { ok: false, truncated: true, issue: 'timeout' as const };
+  type Link = {
+    addonId: string;
+    channelId: string;
+    confidence: number;
+    enabled?: boolean;
+  };
+  const link = (addonId: string, channelId: string, confidence = 1): Link => ({
+    addonId,
+    channelId,
+    confidence,
+  });
+  const listed = (
+    id: string,
+    links: Link[] = [],
+    over: Partial<ChannelInfo> = {}
+  ) =>
+    channel({
+      id,
+      name: id,
+      canonicalAddonId: GUIDE,
+      mappings: links.map((item) => ({
+        ...item,
+        id: item.channelId,
+        name: item.channelId,
+        addonName: item.addonId,
+        enabled: true,
+        canStream: true,
+        epgProvider: false,
+      })),
+      ...over,
+    });
+  const saved = (id: string, streams: Link[]) => ({
+    id,
+    canonicalAddonId: GUIDE,
+    enabled: true,
+    streams,
+  });
+  const response = (channels: ChannelInfo[], sources: Source[]) => ({
+    ...asChannelsResponse(channels),
+    sources,
+  });
+  /** What the draft holds after the reset, and again after a later edit. */
+  const draftAfter = (
+    before: Parameters<typeof restoreIncompleteSourceMappings>[0],
+    data: ReturnType<typeof response>
+  ) => {
+    const result = restoreIncompleteSourceMappings(before, data);
+    const build = (current: typeof before) =>
+      buildVisibleChannelMappings(
+        result.response.channels,
+        current,
+        new Set(),
+        new WeakMap()
+      );
+    const draft = build(result.mappings);
+    expect(build(draft)).toEqual(draft);
+    return { ...result, draft };
+  };
+  const linksOf = (draft: ReturnType<typeof draftAfter>['draft'], id: string) =>
+    (draft.find((item) => item.id === id)?.streams ?? []).map(
+      (stream) => `${stream.addonId}/${stream.channelId}`
+    );
+
+  it.each([
+    ['a timeout on the first catalog', [1, 2]],
+    ['a dropped connection on the third catalog', [0, 1]],
+  ])('loses no link of an 8-catalog source after %s', (_name, read) => {
+    const all = Array.from({ length: 8 }, (_, index) => index);
+    const before = all.map((n) => saved(`ch${n}`, [link(STREAMS, `st${n}`)]));
+    const { draft, keptSourceIds } = draftAfter(
+      before,
+      response(
+        all.map((n) =>
+          listed(`ch${n}`, read.includes(n) ? [link(STREAMS, `st${n}`)] : [])
+        ),
+        [source(GUIDE), source(STREAMS, silent)]
+      )
+    );
+    expect(all.flatMap((n) => linksOf(draft, `ch${n}`))).toEqual(
+      all.map((n) => `${STREAMS}/st${n}`)
+    );
+    expect(keptSourceIds).toEqual([STREAMS]);
+  });
+
+  it.each([
+    ['failed', [source(GUIDE), source(STREAMS, { ok: false })]],
+    ['partial', [source(GUIDE), source(STREAMS, { truncated: true })]],
+    [
+      'failed, with a skipped catalog too',
+      [
+        source(GUIDE),
+        source(STREAMS, { ...silent, skippedCatalogs: ['x (needs genre)'] }),
+      ],
+    ],
+    ['absent', [source(GUIDE)]],
+    // The bare preset ID is not the addon.
+    ['only known by preset', [source(GUIDE), source(STREAMS.slice(0, 3))]],
+  ])(
+    'keeps links, accepted suggestions and rejections of a source %s',
+    (_name, sources) => {
+      const before = [
+        {
+          ...saved('a', [
+            { ...link(STREAMS, 'accepted'), enabled: false },
+            link(OTHER, 'stale'),
+          ]),
+          rejectedStreams: [
+            { addonId: STREAMS, channelId: 'no' },
+            { addonId: OTHER, channelId: 'no' },
+          ],
+        },
+      ];
+      const { draft, response: shown } = draftAfter(
+        before,
+        response(
+          // The scan suggests the accepted stream again and links a rejected one.
+          [
+            listed('a', [
+              link(STREAMS, 'accepted', 0.8),
+              link(STREAMS, 'no'),
+              link(OTHER, 'fresh'),
+            ]),
+          ],
+          [...sources, source(OTHER)]
+        )
+      );
+      expect(draft[0]).toMatchObject({
+        streams: [
+          { ...link(STREAMS, 'accepted'), enabled: false },
+          link(OTHER, 'fresh'),
+        ],
+        rejectedStreams: [{ addonId: STREAMS, channelId: 'no' }],
+      });
+      expect(draft[0].streams).toHaveLength(2);
+      expect(shown.channels[0].mappings).toHaveLength(2);
+    }
+  );
+
+  it.each([
+    ['', {}],
+    [
+      ', even with a catalog that needs a genre',
+      { skippedCatalogs: ['x (needs genre)'] },
+    ],
+  ])('rematches everything when every source was read%s', (_name, over) => {
+    const before = [
+      {
+        ...saved('a', [link(STREAMS, 'old'), link(STREAMS, 'mine', 0)]),
+        rejectedStreams: [{ addonId: STREAMS, channelId: 'no' }],
+      },
+    ];
+    const data = response(
+      [listed('a', [link(STREAMS, 'mine', 0), link(STREAMS, 'new')])],
+      [source(GUIDE), source(STREAMS, over)]
+    );
+    const { draft, response: shown, keptSourceIds } = draftAfter(before, data);
+    expect(shown).toBe(data);
+    expect(keptSourceIds).toEqual([]);
+    expect(linksOf(draft, 'a')).toEqual([`${STREAMS}/mine`, `${STREAMS}/new`]);
+    expect(draft[0].rejectedStreams).toBeUndefined();
+  });
+
+  it('keeps links between complete sources and a channel whose guide failed', () => {
+    const before = [
+      saved('lost', [link(STREAMS, 'x')]),
+      saved('read', [link(STREAMS, 'old')]),
+    ];
+    const { draft, keptSourceIds } = draftAfter(
+      before,
+      response(
+        [listed('read', [link(STREAMS, 'new')])],
+        [source(GUIDE, silent), source(STREAMS)]
+      )
+    );
+    expect(linksOf(draft, 'lost')).toEqual([`${STREAMS}/x`]);
+    expect(linksOf(draft, 'read')).toEqual([`${STREAMS}/new`]);
+    expect(keptSourceIds).toEqual([GUIDE]);
+  });
+
+  it('leaves a kept stream on its channel and in its saved priority', () => {
+    const before = [
+      saved('a', [link(OTHER, 'first'), link(STREAMS, 'second')]),
+      saved('b', []),
+    ];
+    const { draft } = draftAfter(
+      before,
+      response(
+        [
+          listed('a', [link(OTHER, 'first')]),
+          listed('b', [link(STREAMS, 'second')]),
+        ],
+        [source(GUIDE), source(OTHER), source(STREAMS, silent)]
+      )
+    );
+    expect(linksOf(draft, 'a')).toEqual([
+      `${OTHER}/first`,
+      `${STREAMS}/second`,
+    ]);
+    expect(linksOf(draft, 'b')).toEqual([]);
+  });
+
+  it('recognises a rejection saved with the provider ID as the public one', () => {
+    const raw = 'canal:é+/?';
+    const before = [
+      {
+        ...saved('a', []),
+        rejectedStreams: [{ addonId: STREAMS, channelId: raw }],
+      },
+    ];
+    const { draft } = draftAfter(
+      before,
+      response(
+        [listed('a', [link(STREAMS, publicChannelId(STREAMS, raw))])],
+        [source(GUIDE), source(STREAMS, silent)]
+      )
+    );
+    expect(linksOf(draft, 'a')).toEqual([]);
+    expect(draft[0].rejectedStreams).toHaveLength(1);
+  });
+
+  it('says how many catalogs of a source were not read', () => {
+    const counts = { catalogCount: 8, unreadCatalogs: 6 };
+    expect(unreadCatalogsNote(source(STREAMS, { ...silent, ...counts }))).toBe(
+      '6 of 8 catalogs not fully read'
+    );
+    expect(
+      unreadCatalogsNote(source(STREAMS, { ...counts, unreadCatalogs: 0 }))
+    ).toBeUndefined();
+    expect(unreadCatalogsNote(source(STREAMS))).toBeUndefined();
   });
 });

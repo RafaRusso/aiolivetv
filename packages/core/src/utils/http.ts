@@ -314,6 +314,32 @@ export async function makeRequest(url: string, options: RequestOptions) {
   }
 }
 
+/**
+ * Tells why a host never answered. Undefined for an HTTP error status, a
+ * cancelled request or an invalid payload: in those the host did answer, or
+ * was never given the chance.
+ */
+export function unreachableReason(
+  error: unknown
+): 'timeout' | 'connection' | undefined {
+  if (!(error instanceof Error)) return undefined;
+  if (error.name === 'TimeoutError') return 'timeout';
+  if (error instanceof SsrfError)
+    return error.message.startsWith('Could not resolve hostname')
+      ? 'connection'
+      : undefined;
+  // undici: refused/reset connections, and bodies cut off midway.
+  if (
+    error.name !== 'TypeError' ||
+    (error.message !== 'fetch failed' && error.message !== 'terminated')
+  )
+    return undefined;
+  const code = (error.cause as { code?: unknown } | undefined)?.code;
+  return typeof code === 'string' && /TIMEOUT|TIMEDOUT/.test(code)
+    ? 'timeout'
+    : 'connection';
+}
+
 const proxyAgents = new Map<string, Dispatcher>();
 export function getProxyAgent(proxyUrl: string): Dispatcher | undefined {
   if (!proxyUrl) {

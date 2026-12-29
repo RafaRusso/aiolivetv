@@ -355,6 +355,8 @@ export interface ChannelSourceDiagnostic {
   streamCount: number;
   programCount?: number;
   truncated?: boolean;
+  catalogCount?: number;
+  unreadCatalogs?: number;
   skippedCatalogs?: string[];
 }
 

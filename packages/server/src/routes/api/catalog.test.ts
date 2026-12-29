@@ -41,6 +41,10 @@ const fixture = vi.hoisted(() => {
     errorAfterFirstPage: false,
     m3uConfig: undefined as unknown,
     onGuideCatalog: undefined as (() => void) | undefined,
+    guideCatalogs: undefined as string[] | undefined,
+    onPage: undefined as
+      | ((catalog: string, skip: number) => Promise<unknown>)
+      | undefined,
   };
 });
 
@@ -136,7 +140,9 @@ vi.mock('@aiolivetv/core', async () => {
     },
     createLogger: () => ({ info: vi.fn(), error: vi.fn(), warn: vi.fn() }),
     catalogSupportsSkip: () =>
-      fixture.pagedChannels > 0 || fixture.pagedStreams > 0,
+      fixture.pagedChannels > 0 ||
+      fixture.pagedStreams > 0 ||
+      !!fixture.guideCatalogs,
     validateConfig: async (data: unknown) => {
       if (fixture.stalledValidation) return new Promise(() => {});
       return structuredClone(data);
@@ -187,12 +193,10 @@ vi.mock('@aiolivetv/core', async () => {
             id === 'guide'
               ? ['catalog', 'meta', ...(fixture.hybridGuide ? ['stream'] : [])]
               : ['stream'],
-          catalogs: [
-            {
-              id: id === 'guide' ? fixture.guideCatalog : fixture.streamCatalog,
-              type: constants.TV_TYPE,
-            },
-          ],
+          catalogs: (id === 'guide'
+            ? (fixture.guideCatalogs ?? [fixture.guideCatalog])
+            : [fixture.streamCatalog]
+          ).map((catalog) => ({ id: catalog, type: constants.TV_TYPE })),
           behaviorHints: { epgProvider: id === 'guide' && fixture.epg },
         };
       }
@@ -204,6 +208,11 @@ vi.mock('@aiolivetv/core', async () => {
           return { success: true, data: [], errors: [] };
         }
         fixture.catalogCalls++;
+        if (fixture.onPage && id.startsWith('guide.'))
+          return fixture.onPage(
+            id.slice('guide.'.length),
+            Number(new URLSearchParams(extras).get('skip') || 0)
+          );
         if (id.startsWith('guide.')) fixture.onGuideCatalog?.();
         if (
           fixture.catalogError &&
@@ -323,6 +332,7 @@ afterEach(async () => {
   fixture.catalogError = '';
   fixture.errorAfterFirstPage = false;
   fixture.onGuideCatalog = undefined;
+  fixture.guideCatalogs = fixture.onPage = undefined;
   fixture.hybridGuide = false;
   fixture.epg = true;
 });
@@ -1236,6 +1246,281 @@ describe('Channels prepared matching', () => {
       custom: true,
       mappings: [],
     });
+  });
+});
+
+describe('Channels sources with several catalogs', () => {
+  const wait = (ms: number) =>
+    new Promise((resolve) => setTimeout(resolve, ms));
+  const page = (ids: string[]) => ({
+    success: true,
+    data: ids.map((id) => ({ id, name: id })),
+    errors: [],
+  });
+  const failure = (
+    description: string,
+    unreachable?: 'timeout' | 'connection'
+  ) => ({
+    success: false,
+    data: [],
+    errors: [{ description, ...(unreachable ? { unreachable } : {}) }],
+  });
+  const range = (prefix: string, from: number, to: number) =>
+    Array.from(
+      { length: Math.max(0, to - from) },
+      (_, i) => prefix + (from + i)
+    );
+  const guide = () =>
+    fixture.sources.find(
+      (source) => (source as { instanceId?: string }).instanceId === 'guide'
+    )!;
+  const ids = (channels: Array<{ id: string }>) =>
+    channels.map((channel) => channel.id);
+
+  it('stops asking a silent source for more catalogs and reports the scan as incomplete', async () => {
+    fixture.guideCatalogs = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+    const asked: string[] = [];
+    fixture.onPage = async (catalog) => {
+      asked.push(catalog);
+      await wait(20);
+      return failure('The operation was aborted due to timeout', 'timeout');
+    };
+    await scan(true);
+    expect(asked).toEqual(['a', 'b', 'c']);
+    expect(fixture.truncated).toBe(true);
+    expect(guide()).toMatchObject({
+      ok: false,
+      truncated: true,
+      issue: 'timeout',
+      error: expect.stringContaining('4 more catalogs were not read'),
+      catalogCount: 7,
+      unreadCatalogs: 7,
+    });
+    // The other source is unaffected.
+    expect(fixture.sources).toContainEqual(
+      expect.objectContaining({ instanceId: 'streams', ok: true })
+    );
+  });
+
+  it('keeps what the source already returned when a later catalog stays silent', async () => {
+    fixture.guideCatalogs = ['a', 'b', 'c', 'd', 'e'];
+    fixture.onPage = async (catalog, skip) => {
+      if (catalog === 'b') {
+        await wait(20);
+        return failure('fetch failed', 'timeout');
+      }
+      await wait(catalog === 'a' ? 15 : 40);
+      return page(range(catalog, skip, Math.min(skip + 5, 15)));
+    };
+    const channels = await scan(false);
+    expect(ids(channels)).toEqual(
+      expect.arrayContaining([...range('a', 0, 15), ...range('c', 0, 15)])
+    );
+    expect(ids(channels).some((id) => id.startsWith('e'))).toBe(false);
+    expect(guide()).toMatchObject({ ok: false, truncated: true });
+  });
+
+  it('repeats a request once after a dropped connection and carries on', async () => {
+    fixture.guideCatalogs = range('c', 0, 8);
+    const asked: string[] = [];
+    fixture.onPage = async (catalog, skip) => {
+      asked.push(`${catalog}@${skip}`);
+      if (catalog === 'c2' && asked.filter((it) => it === 'c2@0').length === 1)
+        return failure('fetch failed', 'connection');
+      return page(skip ? [] : [catalog + '-0']);
+    };
+    const channels = await scan(false);
+    expect(channels.filter(({ id }) => id.endsWith('-0'))).toHaveLength(8);
+    expect(asked.filter((it) => it === 'c2@0')).toHaveLength(2);
+    expect(guide()).toMatchObject({
+      ok: true,
+      catalogCount: 8,
+      unreadCatalogs: 0,
+    });
+    expect(fixture.truncated).toBe(false);
+  });
+
+  it('gives up on the source when the repeated request is dropped too', async () => {
+    fixture.guideCatalogs = range('c', 0, 8);
+    const asked: string[] = [];
+    fixture.onPage = async (catalog) => {
+      asked.push(catalog);
+      return failure('fetch failed', 'connection');
+    };
+    await scan(false);
+    expect(asked.sort()).toEqual(['c0', 'c0', 'c1', 'c1', 'c2', 'c2']);
+    expect(guide()).toMatchObject({
+      ok: false,
+      truncated: true,
+      unreadCatalogs: 8,
+    });
+  });
+
+  it('does not repeat a request that timed out', async () => {
+    fixture.guideCatalogs = ['a'];
+    let calls = 0;
+    fixture.onPage = async () => {
+      calls++;
+      return failure('The operation was aborted due to timeout', 'timeout');
+    };
+    await scan(false);
+    expect(calls).toBe(1);
+  });
+
+  it.each(['404 - Not Found', '500 - Server Error', '504 - Gateway Timeout'])(
+    'reads the other catalogs after "%s"',
+    async (error) => {
+      fixture.guideCatalogs = ['a', 'b', 'c', 'd', 'e'];
+      fixture.onPage = async (catalog, skip) =>
+        catalog === 'a' ? failure(error) : page(skip ? [] : [catalog + '0']);
+      const channels = await scan(false);
+      expect(ids(channels)).toEqual(
+        expect.arrayContaining(['b0', 'c0', 'd0', 'e0'])
+      );
+      expect(guide()).toMatchObject({
+        ok: false,
+        error: `a: ${error}`,
+        catalogCount: 5,
+        unreadCatalogs: 1,
+      });
+      expect(fixture.truncated).toBe(false);
+    }
+  );
+
+  it('keeps manifest order and first-wins duplicates whichever catalog answers first', async () => {
+    fixture.guideCatalogs = ['a', 'b', 'c', 'd'];
+    const run = async (delays: Record<string, number>) => {
+      fixture.onPage = async (catalog, skip) => {
+        await wait(delays[catalog]);
+        return {
+          success: true,
+          errors: [],
+          data: skip
+            ? []
+            : [
+                { id: 'shared', name: `Shared ${catalog}`, genres: [catalog] },
+                { id: catalog, name: 'Same', genres: [catalog] },
+              ],
+        };
+      };
+      return (await scan(true)).map(({ id, group }) => [id, group]);
+    };
+    const slowFirst = await run({ a: 40, b: 25, c: 10, d: 0 });
+    expect(await run({ a: 0, b: 0, c: 0, d: 0 })).toEqual(slowFirst);
+    expect(slowFirst).toEqual([
+      ['a', 'A'],
+      ['b', 'B'],
+      ['c', 'C'],
+      ['d', 'D'],
+      ['shared', 'A'],
+    ]);
+  });
+
+  it('does not count channels from an earlier, slower catalog towards the limit', async () => {
+    fixture.guideCatalogs = ['a', 'b'];
+    const size = 5000;
+    fixture.onPage = async (catalog, skip) => {
+      if (catalog === 'a') {
+        await wait(60);
+        return page(skip ? [] : range('x', 0, 4000));
+      }
+      // `b` repeats all of `a` before its own channels.
+      return page(range('x', skip, Math.min(skip + size, 49_990)));
+    };
+    const channels = await scan(false);
+    expect(channels).toHaveLength(49_990);
+    expect(fixture.truncated).toBe(false);
+  }, 30_000);
+
+  it('stops at the channel limit of each catalog', async () => {
+    fixture.guideCatalogs = ['a', 'b'];
+    fixture.onPage = async (catalog, skip) =>
+      page(
+        catalog === 'a'
+          ? range('a', skip, skip + 5000)
+          : skip
+            ? []
+            : ['b0', 'b1']
+      );
+    const channels = await scan(false);
+    expect(channels).toHaveLength(50_002);
+    expect(guide()).toMatchObject({
+      truncated: true,
+      error: expect.stringMatching(/^a: reached the 50000 candidate/),
+    });
+  }, 30_000);
+
+  it('never reads more than three catalogs at once, nor two pages of one catalog', async () => {
+    fixture.guideCatalogs = range('c', 0, 10);
+    const active = new Map<string, number>();
+    let peak = 0;
+    let pagePeak = 0;
+    fixture.onPage = async (catalog, skip) => {
+      active.set(catalog, (active.get(catalog) ?? 0) + 1);
+      const counts = [...active.values()];
+      peak = Math.max(
+        peak,
+        counts.reduce((a, b) => a + b, 0)
+      );
+      pagePeak = Math.max(pagePeak, ...counts);
+      await wait(3);
+      active.set(catalog, active.get(catalog)! - 1);
+      return page(range(catalog + '-', skip, Math.min(skip + 5, 15)));
+    };
+    expect(await scan(false)).toHaveLength(150);
+    expect(peak).toBe(3);
+    expect(pagePeak).toBe(1);
+  });
+
+  it('returns finished catalogs and one message when the time budget ends', async () => {
+    fixture.guideCatalogs = ['a', 'b', 'c', 'd', 'e'];
+    fixture.budgetMs = 120;
+    const asked = new Set<string>();
+    fixture.onPage = async (catalog, skip) => {
+      asked.add(catalog);
+      if (catalog !== 'b') await wait(1000);
+      return page(skip ? [] : ['b0']);
+    };
+    const channels = await scan(false);
+    expect(ids(channels)).toContain('b0');
+    expect([...asked]).toEqual(['a', 'b', 'c', 'd']);
+    expect(fixture.scanSignal?.aborted).toBe(true);
+    expect(fixture.truncated).toBe(true);
+    expect(guide().error).toMatch(/^a: stopped at the \d+s scan time limit/);
+    expect(guide().error).not.toContain(' · ');
+  });
+
+  it('asks for nothing else once the client disconnects', async () => {
+    fixture.guideCatalogs = range('c', 0, 10);
+    fixture.onPage = async () => {
+      await wait(30);
+      return page([]);
+    };
+    await scan(false, false, 'bbc');
+    fixture.inventory.clear();
+    const { port } = server!.address() as { port: number };
+    const client = new AbortController();
+    let calls = 0;
+    fixture.onPage = async () => {
+      if (++calls === 3) client.abort();
+      await wait(30);
+      return page(['x' + calls]);
+    };
+    await expect(
+      fetch(`http://127.0.0.1:${port}/catalogs/channels`, {
+        method: 'POST',
+        signal: client.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userData: {
+            presets: [{ instanceId: 'guide-preset', enabled: true }],
+          },
+        }),
+      })
+    ).rejects.toThrow();
+    await wait(120);
+    expect(calls).toBe(3);
+    expect(fixture.inventory.size).toBe(0);
   });
 });
 

@@ -60,6 +60,8 @@ import {
   moveChannelInOrder,
   buildVisibleChannelMappings,
   clearAutomaticChannelMappings,
+  restoreIncompleteSourceMappings,
+  unreadCatalogsNote,
   unlinkChannelStream,
   canUnlinkChannelStream,
   type ChannelMappingProjectionCache,
@@ -170,12 +172,14 @@ export function ChannelsMenu() {
   const queryKey = queryOptions.queryKey;
   const query = useQuery(queryOptions);
   const [refreshError, setRefreshError] = React.useState<string | null>(null);
+  const [keptSources, setKeptSources] = React.useState<string[]>([]);
   const [sourceTest, setSourceTest] = React.useState<ChannelsResponse>();
   const [copyStatus, setCopyStatus] = React.useState('');
   const activeScan = React.useRef<AbortController | null>(null);
   React.useEffect(() => {
     setSourceTest(undefined);
     setRefreshError(null);
+    setKeptSources([]);
     setScanChanges(null);
     return () => activeScan.current?.abort();
   }, [channelsConfigKey]);
@@ -375,7 +379,7 @@ export function ChannelsMenu() {
               ),
             }
           : current;
-        const data = await fetchChannels(draft, {
+        let data = await fetchChannels(draft, {
           autoMatch: !testOnly,
           refresh: true,
           refreshPresets,
@@ -397,15 +401,34 @@ export function ChannelsMenu() {
           return;
         }
         if (previous) setScanChanges(compareChannelScans(previous, data));
+        setKeptSources([]);
         if (reset) {
+          const restored = restoreIncompleteSourceMappings(
+            current.channelMappings,
+            data
+          );
+          data = restored.response;
+          const names = new Map(
+            [...(previous?.sources ?? []), ...data.sources].map((source) => [
+              source.instanceId,
+              source.name,
+            ])
+          );
+          setKeptSources([
+            ...new Set(
+              restored.keptSourceIds.map(
+                (id) => names.get(id) ?? resolveChannelSource(id).label ?? id
+              )
+            ),
+          ]);
           const visibleMappings = buildVisibleMappings(
             data.channels,
-            draft.channelMappings
+            restored.mappings
           );
           const visibleIds = new Set(
             visibleMappings.map((mapping) => mapping.id)
           );
-          const hidden = (draft.channelMappings ?? []).filter(
+          const hidden = restored.mappings.filter(
             (mapping) => mapping.hidden && !visibleIds.has(mapping.id)
           );
           setUserData((latest) => ({
@@ -430,13 +453,19 @@ export function ChannelsMenu() {
         setIsMatchingStreams(false);
       }
     },
-    [buildVisibleMappings, queryClient, queryKey, setUserData]
+    [
+      buildVisibleMappings,
+      queryClient,
+      queryKey,
+      resolveChannelSource,
+      setUserData,
+    ]
   );
 
   const resetMappingsConfirm = useConfirmationDialog({
     title: 'Clear mappings and rematch?',
     description:
-      'Clear automatic mappings (including accepted suggestions) and previous rejections, then run matching again. Manual links, manual streams, channel customizations and removed channels are preserved. Changes stay in your draft until you click Save.',
+      'Clear automatic mappings (including accepted suggestions) and previous rejections, then run matching again. Manual links, manual streams, channel customizations and removed channels are preserved. Sources that cannot be read completely, or are turned off, keep their current mappings and rejections. Changes stay in your draft until you click Save.',
     actionText: 'Clear and rematch',
     onConfirm: () => void refreshStreamMappings(true),
   });
@@ -1675,7 +1704,8 @@ export function ChannelsMenu() {
                       <p className="text-xs text-[--muted]">
                         {s.channelCount} channels · {s.streamCount} streams
                         {s.programCount !== undefined &&
-                          ` · ${s.programCount} programmes`}{' '}
+                          ` · ${s.programCount} programmes`}
+                        {unreadCatalogsNote(s) && ` · ${unreadCatalogsNote(s)}`}{' '}
                         · {s.stage} · {s.durationMs} ms
                       </p>
                       <p className="text-xs text-[--muted]">
@@ -2198,6 +2228,17 @@ export function ChannelsMenu() {
                 )}
               </details>
             ) : null}
+            {keptSources.length > 0 ? (
+              <p
+                role="status"
+                className="rounded-md border border-amber-500/40 px-3 py-2 text-sm text-amber-400"
+              >
+                Not rematched: {keptSources.join(', ')}. These sources were not
+                read completely or are turned off, so their links, accepted
+                suggestions and rejections were kept as they were. Run Clear and
+                rematch again once they can be read.
+              </p>
+            ) : null}
             {refreshError ? (
               <p className="rounded-md border border-red-500/40 px-3 py-2 text-sm text-red-400">
                 Refresh failed: {refreshError}
@@ -2213,9 +2254,10 @@ export function ChannelsMenu() {
               <div className="space-y-1 rounded-md border border-amber-500/40 px-3 py-2 text-xs">
                 {channelsResponse.scan?.truncated ? (
                   <p className="text-amber-400">
-                    The scan reached a safety limit and returned partial results
-                    after {Math.round(channelsResponse.scan.durationMs / 1000)}
-                    s.
+                    The scan is incomplete: it returned partial results after{' '}
+                    {Math.round(channelsResponse.scan.durationMs / 1000)}s.
+                    Channels from the sources below may be missing from this
+                    list. Refresh to try again.
                   </p>
                 ) : null}
                 {channelsResponse.scan?.matchingTruncated ? (
@@ -2237,6 +2279,9 @@ export function ChannelsMenu() {
                         : ''}
                       {source.issue || source.truncated
                         ? `: ${source.issue ? sourceActions[source.issue] : 'stopped early'}`
+                        : ''}
+                      {unreadCatalogsNote(source)
+                        ? ` (${unreadCatalogsNote(source)})`
                         : ''}
                     </p>
                   );

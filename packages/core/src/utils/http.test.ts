@@ -21,7 +21,9 @@ vi.mock('undici', async (original) => ({
   fetch: vi.fn(),
 }));
 
-const { makeRequest, makeUrlLogSafe } = await import('./http.js');
+const { unreachableReason, makeRequest, makeUrlLogSafe } =
+  await import('./http.js');
+const { SsrfError } = await import('./ssrf.js');
 const { fetch, Response } = await import('undici');
 beforeEach(() => {
   vi.mocked(fetch).mockReset();
@@ -134,3 +136,40 @@ it.each(['60', new Date(Date.now() + 60000).toUTCString()])(
     expect(fetch).toHaveBeenCalledTimes(2);
   }
 );
+
+it('tells a source that never answered from one that answered with an error', async () => {
+  // A real timeout, as raised by the request itself.
+  vi.mocked(fetch).mockImplementationOnce(
+    (_url, init) =>
+      new Promise((_, reject) => {
+        const signal = init!.signal as AbortSignal;
+        signal.addEventListener('abort', () => reject(signal.reason));
+      })
+  );
+  const timeout = await makeRequest('https://example.test/slow', {
+    timeout: 10,
+  }).catch((error: unknown) => error);
+  expect(unreachableReason(timeout)).toBe('timeout');
+  const failed = (code: string) =>
+    new TypeError('fetch failed', { cause: { code } });
+  expect(unreachableReason(failed('UND_ERR_CONNECT_TIMEOUT'))).toBe('timeout');
+  expect(unreachableReason(failed('ETIMEDOUT'))).toBe('timeout');
+  for (const dropped of [
+    failed('ECONNRESET'),
+    new TypeError('fetch failed'),
+    new TypeError('terminated'),
+    new SsrfError('Could not resolve hostname: x.test'),
+  ])
+    expect(unreachableReason(dropped)).toBe('connection');
+
+  for (const answered of [
+    new Error('404 - Not Found'),
+    new Error('504 - Gateway Timeout'),
+    new SyntaxError('Unexpected token < in JSON'),
+    new TypeError('Cannot read properties of undefined'),
+    new SsrfError('Blocked hostname: localhost'),
+    new DOMException('This operation was aborted', 'AbortError'),
+    'fetch failed',
+  ])
+    expect(unreachableReason(answered)).toBeUndefined();
+});

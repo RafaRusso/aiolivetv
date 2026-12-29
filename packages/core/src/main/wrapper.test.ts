@@ -172,6 +172,32 @@ it.each([
     ).rejects.toThrow('502 - Service unavailable');
   }
 );
+it('shares one ceiling of 12 simultaneous catalog requests across every scan', async () => {
+  vi.useRealTimers();
+  let active = 0;
+  let peak = 0;
+  vi.mocked(makeRequest).mockImplementation(async () => {
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    active--;
+    return new Response(JSON.stringify({ metas: [] })) as never;
+  });
+  const scans = [new AbortController(), new AbortController()];
+  await Promise.all(
+    scans.flatMap(({ signal }) =>
+      Array.from({ length: 16 }, (_, index) =>
+        new Wrapper(addon('custom')).getCatalogResponse(
+          'tv',
+          `c${index}`,
+          undefined,
+          { signal }
+        )
+      )
+    )
+  );
+  expect(makeRequest).toHaveBeenCalledTimes(32);
+  expect(peak).toBe(12);
+});
 describe('EPG manifest requests', () => {
   it('refreshes a cached catalog and surfaces failures instead of returning stale channels', async () => {
     const ttl = appConfig.resources.cache.catalog.ttl['*'];

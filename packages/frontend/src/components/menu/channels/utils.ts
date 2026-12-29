@@ -79,6 +79,17 @@ export function channelDiagnosticReport(response: ChannelsResponse) {
   );
 }
 
+function hasSkippedCatalogs(source: ChannelSourceDiagnostic) {
+  return source.skippedCatalogs?.some(
+    (catalog) => !catalog.endsWith(' (one-off events)')
+  );
+}
+
+export function unreadCatalogsNote(source: ChannelSourceDiagnostic) {
+  if (!source.unreadCatalogs || !source.catalogCount) return undefined;
+  return `${source.unreadCatalogs} of ${source.catalogCount} catalog${source.catalogCount === 1 ? '' : 's'} not fully read`;
+}
+
 export function compareChannelScans(
   previous: ChannelsResponse,
   next: ChannelsResponse
@@ -87,10 +98,6 @@ export function compareChannelScans(
     previous.channels.map((channel) => [channel.id, channel])
   );
   const after = new Map(next.channels.map((channel) => [channel.id, channel]));
-  const skippedInventory = (source: ChannelsResponse['sources'][number]) =>
-    source.skippedCatalogs?.some(
-      (catalog) => !catalog.endsWith(' (one-off events)')
-    );
   const complete = (scan: ChannelsResponse, addonId: string) =>
     !scan.scan?.truncated &&
     scan.sources.some(
@@ -98,7 +105,7 @@ export function compareChannelScans(
         source.instanceId === addonId &&
         source.ok &&
         !source.truncated &&
-        !skippedInventory(source)
+        !hasSkippedCatalogs(source)
     );
   const changed = next.channels.filter((channel) => {
     const old = before.get(channel.id);
@@ -131,7 +138,7 @@ export function compareChannelScans(
     incomplete: Boolean(
       next.scan?.truncated ||
       next.sources.some(
-        (source) => !source.ok || source.truncated || skippedInventory(source)
+        (source) => !source.ok || source.truncated || hasSkippedCatalogs(source)
       )
     ),
   };
@@ -201,6 +208,159 @@ export function clearAutomaticChannelMappings(
           stream.channelId === mapping.id)
     ),
   }));
+}
+
+type SavedStream = NonNullable<ChannelMapping['streams']>[number];
+
+// Same encoding as `publicChannelId` in core, which needs Node's Buffer. Saved
+// drafts may still hold the provider's raw ID.
+function publicStreamKey(addonId: string, channelId: string) {
+  if (channelId.startsWith('aiolivetv:'))
+    return streamSourceKey(addonId, channelId);
+  const bytes = new TextEncoder().encode(JSON.stringify([addonId, channelId]));
+  const encoded = btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  return streamSourceKey(addonId, `aiolivetv:ext:${encoded}`);
+}
+
+/**
+ * Finishes "Clear and rematch" once the scan is known. A source that was not
+ * read completely cannot be rematched, so whatever the draft held for it goes
+ * back exactly as it was: links, accepted suggestions and rejections.
+ */
+export function restoreIncompleteSourceMappings(
+  saved: UserData['channelMappings'],
+  response: ChannelsResponse
+): {
+  response: ChannelsResponse;
+  mappings: ChannelMapping[];
+  keptSourceIds: string[];
+} {
+  // Diagnostics carry the addon ID stored in the mappings (preset + hash).
+  const completeIds = new Set(
+    response.sources
+      // A catalog skipped for needing a search or genre is not a failure.
+      .filter((source) => source.ok && !source.truncated)
+      .map((source) => source.instanceId)
+  );
+  const isIncomplete = (addonId: string) =>
+    addonId !== MANUAL_STREAM_ADDON_ID && !completeIds.has(addonId);
+  const listedIds = new Set(response.channels.map((channel) => channel.id));
+  const sourceNames = new Map(
+    response.sources.map((source) => [source.instanceId, source])
+  );
+  const keptSources = new Set<string>();
+
+  const cleared = clearAutomaticChannelMappings(saved);
+  const mappings = (saved ?? []).map((mapping, index): ChannelMapping => {
+    const { canonicalAddonId } = mapping;
+    // The channel itself was not (reliably) listed, so nothing could be matched
+    // to it, not even by the sources that were read completely.
+    const unlisted =
+      !isCustomChannel(mapping) &&
+      (!canonicalAddonId || isIncomplete(canonicalAddonId)) &&
+      (!listedIds.has(mapping.id) ||
+        Boolean(mapping.streams?.some(isManualStreamMapping)));
+    const untouched = new Set(cleared[index].streams);
+    const keeps = ({ addonId }: { addonId: string }) => {
+      if (isIncomplete(addonId)) keptSources.add(addonId);
+      else if (unlisted) keptSources.add(canonicalAddonId ?? addonId);
+      else return false;
+      return true;
+    };
+    const rejectedStreams = mapping.rejectedStreams?.filter(keeps);
+    return {
+      ...cleared[index],
+      streams: mapping.streams?.filter(
+        (stream) => untouched.has(stream) || keeps(stream)
+      ),
+      rejectedStreams: rejectedStreams?.length ? rejectedStreams : undefined,
+    };
+  });
+  if (keptSources.size === 0) return { response, mappings, keptSourceIds: [] };
+
+  const keyOf = (stream: { addonId: string; channelId: string }) =>
+    publicStreamKey(stream.addonId, stream.channelId);
+  const savedById = new Map((saved ?? []).map((item) => [item.id, item]));
+  const restoredById = new Map(mappings.map((item) => [item.id, item]));
+  const scanned = new Map<string, ChannelInfo['mappings'][number]>();
+  for (const channel of response.channels)
+    for (const mapping of channel.mappings)
+      if (!scanned.has(keyOf(mapping))) scanned.set(keyOf(mapping), mapping);
+  // Streams already linked to a listed channel stay there instead of moving.
+  const linked = new Set(
+    mappings.flatMap((mapping) =>
+      listedIds.has(mapping.id) && !mapping.hidden
+        ? (mapping.streams ?? [])
+            .filter((stream) => isIncomplete(stream.addonId))
+            .map(keyOf)
+        : []
+    )
+  );
+
+  const channels = response.channels.map((channel): ChannelInfo => {
+    const restored = restoredById.get(channel.id);
+    const kept = new Map(
+      (restored?.streams ?? [])
+        .filter((stream) => !isManualStreamMapping(stream))
+        .map((stream) => [keyOf(stream), stream])
+    );
+    const rejected = new Set((restored?.rejectedStreams ?? []).map(keyOf));
+    const matched = new Map(
+      channel.mappings
+        .filter((mapping) => {
+          const key = keyOf(mapping);
+          return (
+            isManualStreamMapping(mapping) ||
+            kept.has(key) ||
+            (!rejected.has(key) && !linked.has(key))
+          );
+        })
+        .map((mapping) => [keyOf(mapping), mapping])
+    );
+    const fromSaved = (stream: SavedStream) => {
+      const known = scanned.get(keyOf(stream));
+      const name = stream.name ?? stream.channelId;
+      return {
+        ...(known ?? {
+          id: stream.channelId,
+          addonId: stream.addonId,
+          addonName: sourceNames.get(stream.addonId)?.name ?? stream.addonId,
+          name,
+          poster: null,
+          epgProvider: false,
+          canStream: false,
+          declared: null,
+        }),
+        channelId: stream.channelId,
+        confidence: stream.confidence ?? 0,
+        matchReasons: undefined,
+        enabled: stream.enabled !== false,
+      };
+    };
+    // Follow the saved priority, then whatever this scan newly matched.
+    const ordered: ChannelInfo['mappings'] = [];
+    for (const stream of savedById.get(channel.id)?.streams ?? []) {
+      const key = keyOf(stream);
+      const current = matched.get(key);
+      if (kept.has(key)) ordered.push(fromSaved(stream));
+      else if (current) ordered.push(current);
+      matched.delete(key);
+    }
+    ordered.push(...matched.values());
+    return {
+      ...channel,
+      mappings: ordered,
+      rejectedStreams: restored?.rejectedStreams ?? channel.rejectedStreams,
+    };
+  });
+  return {
+    response: { ...response, channels },
+    mappings,
+    keptSourceIds: [...keptSources],
+  };
 }
 
 export type ChannelMappingProjectionCache = WeakMap<

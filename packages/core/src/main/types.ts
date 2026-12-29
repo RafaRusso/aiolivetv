@@ -22,6 +22,8 @@ import type { PrecomputeSubTimings } from '../streams/precomputer.js';
 export interface AIOStreamsError {
   title?: string;
   description?: string;
+  /** Set when the source never answered, as opposed to an error response. */
+  unreachable?: 'timeout' | 'connection';
 }
 
 export interface AIOStreamsResponse<T> {
