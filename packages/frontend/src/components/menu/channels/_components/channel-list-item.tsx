@@ -13,7 +13,11 @@ import {
   DropdownMenuSeparator,
 } from '../../../ui/dropdown-menu';
 import type { ChannelInfo } from '@/lib/api';
-import { getChannelSourceLabel, getMappingStats } from '../utils';
+import {
+  countActiveChannelStreams,
+  getChannelSourceLabel,
+  getMappingStats,
+} from '../utils';
 import {
   ConfirmationDialog,
   useConfirmationDialog,
@@ -29,6 +33,7 @@ export type ChannelListItemProps = {
   onToggleSelect: () => void;
   onToggleEnabled: (enabled: boolean) => void;
   onOpenMappings: () => void;
+  onQuickLinkStream?: () => void;
   onEdit: () => void;
   onRemove: () => void;
   sortableId?: string;
@@ -89,11 +94,14 @@ export function ChannelListItem({
   onToggleSelect,
   onToggleEnabled,
   onOpenMappings,
+  onQuickLinkStream,
   onEdit,
   onRemove,
   sortableId,
 }: ChannelListItemProps) {
   const { accepted, pending, total } = getMappingStats(channel);
+  const activeStreams = countActiveChannelStreams(channel);
+  const handleQuickLink = onQuickLinkStream ?? onOpenMappings;
   const sourceLabel = getChannelSourceLabel(channel);
   const [logoFailed, setLogoFailed] = useState(false);
   const displayNumber = channel.channelNumber;
@@ -227,7 +235,17 @@ export function ChannelListItem({
           </span>
         ) : null}
 
-        <div className="flex-shrink-0 sm:hidden">
+        <div className="flex flex-shrink-0 items-center gap-1.5 sm:hidden">
+          {activeStreams === 0 ? (
+            <button
+              type="button"
+              onClick={handleQuickLink}
+              title={`Link stream to ${channel.name}`}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/25"
+            >
+              + Link stream
+            </button>
+          ) : null}
           <DropdownMenu
             align="end"
             trigger={
@@ -250,6 +268,11 @@ export function ChannelListItem({
               <LuPower className="mr-2 h-4 w-4" />
               {channel.enabled ? 'Disable channel' : 'Enable channel'}
             </DropdownMenuItem>
+            {activeStreams === 0 ? (
+              <DropdownMenuItem onSelect={handleQuickLink}>
+                <LuLink className="mr-2 h-4 w-4" />+ Link stream
+              </DropdownMenuItem>
+            ) : null}
             <DropdownMenuItem onSelect={onOpenMappings}>
               <LuLink className="mr-2 h-4 w-4" />
               Mappings ({accepted}/{total})
@@ -270,12 +293,24 @@ export function ChannelListItem({
           </DropdownMenu>
         </div>
         <div className="hidden flex-shrink-0 items-center gap-2 sm:flex">
-          <MappingBadge
-            accepted={accepted}
-            pending={pending}
-            total={total}
-            onClick={onOpenMappings}
-          />
+          {activeStreams === 0 ? (
+            <button
+              type="button"
+              onClick={handleQuickLink}
+              title={`Link stream to ${channel.name}`}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/25"
+            >
+              + Link stream
+            </button>
+          ) : null}
+          {activeStreams > 0 || total > 0 ? (
+            <MappingBadge
+              accepted={accepted}
+              pending={pending}
+              total={total}
+              onClick={onOpenMappings}
+            />
+          ) : null}
           <Switch
             value={channel.enabled}
             onValueChange={onToggleEnabled}

@@ -2,6 +2,8 @@ import React from 'react';
 import { BiPlus, BiRefresh, BiReset, BiUndo } from 'react-icons/bi';
 import {
   LuArrowDownAZ,
+  LuCheck,
+  LuGitMerge,
   LuHash,
   LuLayers,
   LuPower,
@@ -35,6 +37,7 @@ import {
   type ChannelInfo,
   type ChannelsResponse,
 } from '@/lib/api';
+import { BatchPreviewModal } from './_components/batch-preview-modal';
 import { ChannelEditModal } from './_components/channel-edit-modal';
 import {
   ChannelListItem,
@@ -61,7 +64,14 @@ import {
   canUnlinkChannelStream,
   type ChannelMappingProjectionCache,
   filterChannelsByReview,
-  findDuplicateGroups,
+  findDuplicateChannelGroups,
+  mergeDuplicateChannels,
+  acceptAllSuggestionsInView,
+  addPrimariesToChannelIds,
+  createChannelSourceResolver,
+  findOrphanSourceChannels,
+  hideChannelMappings,
+  summarizeOrphansBySource,
   getRemovedChannels,
   getChannelSourceLabel,
   getKnownChannelSources,
@@ -128,6 +138,7 @@ export function ChannelsMenu() {
   const [mappingChannelId, setMappingChannelId] = React.useState<string | null>(
     null
   );
+  const [focusStreamSearch, setFocusStreamSearch] = React.useState(false);
   const [editChannelId, setEditChannelId] = React.useState<string | null>(null);
   const [isMatchingStreams, setIsMatchingStreams] = React.useState(false);
   const [reviewFilter, setReviewFilter] =
@@ -229,13 +240,57 @@ export function ChannelsMenu() {
     [channels]
   );
   const duplicateGroups = React.useMemo(
-    () => findDuplicateGroups(channels),
+    () => findDuplicateChannelGroups(channels),
     [channels]
+  );
+  const duplicateExtraCount = React.useMemo(
+    () =>
+      duplicateGroups.reduce(
+        (total, group) => total + group.duplicateIds.length,
+        0
+      ),
+    [duplicateGroups]
   );
   const duplicateIds = React.useMemo(
     () => new Set(duplicateGroups.flatMap((group) => group.channelIds)),
     [duplicateGroups]
   );
+  const hasActiveSourceInventory =
+    !isInitialLoading &&
+    !query.isError &&
+    (channelsResponse.sources.length > 0 || (userData.presets?.length ?? 0) > 0);
+  const resolveChannelSource = React.useMemo(
+    () =>
+      createChannelSourceResolver({
+        sources: channelsResponse.sources,
+        presets: userData.presets,
+        parentConfig: userData.parentConfig,
+      }),
+    [channelsResponse.sources, userData.presets, userData.parentConfig]
+  );
+  const orphanChannels = React.useMemo(() => {
+    if (!hasActiveSourceInventory) return [];
+    const visibleSet = new Set(channels.map((channel) => channel.id));
+    return [
+      ...findOrphanSourceChannels(channels, resolveChannelSource),
+      ...findOrphanSourceChannels(
+        (userData.channelMappings ?? []).filter(
+          (mapping) => !visibleSet.has(mapping.id)
+        ),
+        resolveChannelSource
+      ),
+    ];
+  }, [
+    hasActiveSourceInventory,
+    channels,
+    userData.channelMappings,
+    resolveChannelSource,
+  ]);
+  const orphanSources = React.useMemo(
+    () => summarizeOrphansBySource(orphanChannels, resolveChannelSource),
+    [orphanChannels, resolveChannelSource]
+  );
+  const totalOrphanCount = orphanChannels.length;
   const noStreamCount = React.useMemo(
     () =>
       channels.filter(
@@ -690,38 +745,15 @@ export function ChannelsMenu() {
       for (const id of ids) next.delete(id);
       return next;
     });
-    setUserData((current) => {
-      const mappingsById = new Map(
-        (current.channelMappings ?? []).map((mapping) => [mapping.id, mapping])
-      );
-      const visibleMappings = buildVisibleMappings(
-        nextChannels,
-        current.channelMappings
-      ).filter((mapping) => !ids.has(mapping.id));
-      const hidden = [
-        ...(current.channelMappings ?? []).filter(
-          (mapping) => mapping.hidden && !ids.has(mapping.id)
-        ),
-        ...[...ids].map((id) => {
-          const previous = mappingsById.get(id);
-          const channel = channelsById.get(id);
-          return {
-            ...previous,
-            id,
-            ...(channel?.custom || previous?.custom
-              ? { custom: true as const }
-              : {}),
-            hidden: true as const,
-            enabled: false,
-            name: channel?.name ?? previous?.name,
-            poster: channel?.poster ?? previous?.poster ?? undefined,
-            canonicalAddonId:
-              channel?.canonicalAddonId ?? previous?.canonicalAddonId,
-          };
-        }),
-      ];
-      return { ...current, channelMappings: [...visibleMappings, ...hidden] };
-    });
+    setUserData((current) => ({
+      ...current,
+      channelMappings: hideChannelMappings(
+        current.channelMappings,
+        buildVisibleMappings(nextChannels, current.channelMappings),
+        ids,
+        channels
+      ),
+    }));
   };
 
   const restoreChannels = (channelIds: Iterable<string>) => {
@@ -991,6 +1023,19 @@ export function ChannelsMenu() {
     () => new Set(filteredChannels.map((channel) => channel.id)),
     [filteredChannels]
   );
+  const filteredSuggestionCount = React.useMemo(
+    () => countSuggestions(filteredChannels),
+    [filteredChannels]
+  );
+  const filteredSuggestionChannelCount = React.useMemo(
+    () =>
+      filteredChannels.filter((channel) =>
+        channel.mappings.some((mapping) =>
+          isVisibleChannelSuggestion(mapping.confidence)
+        )
+      ).length,
+    [filteredChannels]
+  );
   const activeSource = React.useMemo(
     () => knownSources.find((item) => item.id === sourceFilter) ?? null,
     [knownSources, sourceFilter]
@@ -1182,8 +1227,128 @@ export function ChannelsMenu() {
     },
   });
 
-  const openMappings = (channelId: string) => {
+  const deduplicateChannels = () => {
+    const currentResponse = asChannelsResponse(
+      queryClient.getQueryData<ChannelsResponse>(queryKey)
+    );
+    const result = mergeDuplicateChannels(currentResponse.channels);
+    if (result.mergedCount === 0) return;
+    const hiddenIdSet = new Set(
+      result.hiddenChannels.map((channel) => channel.id)
+    );
+    queryClient.setQueryData(queryKey, {
+      ...currentResponse,
+      channels: result.channels,
+      removedChannels: [
+        ...currentResponse.removedChannels.filter(
+          (channel) => !hiddenIdSet.has(channel.id)
+        ),
+        ...result.hiddenChannels.map((channel) => ({
+          id: channel.id,
+          name: channel.name ?? channel.id,
+          poster: channel.poster,
+          sourceName: channel.sourceName,
+        })),
+      ],
+    });
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const id of hiddenIdSet) next.delete(id);
+      return next;
+    });
+    setUserData((current) => ({
+      ...current,
+      channelMappings: hideChannelMappings(
+        current.channelMappings,
+        buildVisibleMappings(
+          result.channels,
+          current.channelMappings,
+          result.customizedIds
+        ),
+        hiddenIdSet,
+        currentResponse.channels
+      ),
+      ...(current.channelOrder
+        ? {
+            channelOrder: addPrimariesToChannelIds(
+              current.channelOrder,
+              result.groups
+            ),
+          }
+        : {}),
+      ...(current.mergedCatalogs
+        ? {
+            mergedCatalogs: current.mergedCatalogs.map((catalog) =>
+              catalog.channelIds
+                ? {
+                    ...catalog,
+                    channelIds: addPrimariesToChannelIds(
+                      catalog.channelIds,
+                      result.groups
+                    ),
+                  }
+                : catalog
+            ),
+          }
+        : {}),
+    }));
+  };
+
+  const deduplicateModal = useDisclosure(false);
+  const duplicateGroupItems = React.useMemo(() => {
+    if (!deduplicateModal.isOpen) return [];
+    const byId = new Map(channels.map((channel) => [channel.id, channel]));
+    const describe = (id: string) => {
+      const channel = byId.get(id);
+      return channel
+        ? `${channel.name} (${getChannelSourceLabel(channel)})`
+        : id;
+    };
+    return duplicateGroups.map((group) => ({
+      key: group.primaryId,
+      label: `Keep ${describe(group.primaryId)}`,
+      detail: `Merge ${group.duplicateIds.map(describe).join(', ')}`,
+    }));
+  }, [deduplicateModal.isOpen, channels, duplicateGroups]);
+
+  const acceptSuggestionsInView = () => {
+    setChannels((current) =>
+      acceptAllSuggestionsInView(current, filteredChannelIds)
+    );
+  };
+
+  const acceptSuggestionsConfirm = useConfirmationDialog({
+    title: 'Accept all suggestions in view?',
+    description: `Accept ${filteredSuggestionCount} pending stream suggestion${filteredSuggestionCount === 1 ? '' : 's'} across ${filteredSuggestionChannelCount} channel${filteredSuggestionChannelCount === 1 ? '' : 's'} in the current view? Changes stay in your draft until you click Save.`,
+    actionText: `Accept (${filteredSuggestionCount})`,
+    onConfirm: acceptSuggestionsInView,
+  });
+
+  const handleQuickAcceptSuggestions = () => {
+    if (filteredSuggestionCount === 0) return;
+    if (filteredSuggestionCount > 10) {
+      acceptSuggestionsConfirm.open();
+    } else {
+      acceptSuggestionsInView();
+    }
+  };
+
+  const cleanOrphansModal = useDisclosure(false);
+  const orphanSourceItems = (status: 'disabled' | 'missing') =>
+    orphanSources
+      .filter((source) => source.status === status)
+      .map((source) => ({
+        key: source.key,
+        label: source.label,
+        detail: `${source.count} channel${source.count === 1 ? '' : 's'}`,
+      }));
+
+  const openMappings = (
+    channelId: string,
+    options?: { focusStreamSearch?: boolean }
+  ) => {
     setMappingChannelId(channelId);
+    setFocusStreamSearch(Boolean(options?.focusStreamSearch));
     mappingModal.open();
   };
 
@@ -1208,6 +1373,9 @@ export function ChannelsMenu() {
         updateChannel(channel.id, (item) => ({ ...item, enabled }));
       }}
       onOpenMappings={() => openMappings(channel.id)}
+      onQuickLinkStream={() =>
+        openMappings(channel.id, { focusStreamSearch: true })
+      }
       onEdit={() => openEdit(channel.id)}
       onRemove={() => removeChannel(channel.id)}
     />
@@ -1555,7 +1723,7 @@ export function ChannelsMenu() {
               </details>
             )}
             {channels.length > 0 ? (
-              <div className="mb-4">
+              <div className="mb-4 space-y-2.5">
                 <NeedsReviewCard
                   filter={reviewFilter}
                   onFilterChange={setReviewFilter}
@@ -1564,6 +1732,66 @@ export function ChannelsMenu() {
                   duplicateGroups={duplicateGroups}
                   noScheduleCount={noScheduleCount}
                 />
+                {duplicateExtraCount > 0 ||
+                filteredSuggestionCount > 0 ||
+                totalOrphanCount > 0 ? (
+                  <div
+                    role="region"
+                    aria-label="Quick channel actions"
+                    className="flex flex-wrap items-center gap-2 rounded-[--radius-md] border border-[--border] bg-[--subtle]/40 px-3 py-2"
+                  >
+                    {duplicateExtraCount > 0 ? (
+                      <Button
+                        size="xs"
+                        intent="primary-subtle"
+                        leftIcon={<LuGitMerge className="h-3.5 w-3.5" />}
+                        onClick={deduplicateModal.open}
+                      >
+                        Deduplicate ({duplicateExtraCount})
+                      </Button>
+                    ) : null}
+                    {filteredSuggestionCount > 0 ? (
+                      <Button
+                        size="xs"
+                        intent="primary-subtle"
+                        leftIcon={<LuCheck className="h-3.5 w-3.5" />}
+                        onClick={handleQuickAcceptSuggestions}
+                      >
+                        Accept suggestions ({filteredSuggestionCount})
+                      </Button>
+                    ) : null}
+                    {totalOrphanCount > 0 ? (
+                      <Button
+                        size="xs"
+                        intent="alert-subtle"
+                        leftIcon={<LuTrash2 className="h-3.5 w-3.5" />}
+                        onClick={cleanOrphansModal.open}
+                      >
+                        Hide orphan channels ({totalOrphanCount})
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : totalOrphanCount > 0 ? (
+              <div
+                role="region"
+                aria-label="Orphan channel cleanup"
+                className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-[--radius-md] border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs"
+              >
+                <span className="text-amber-300">
+                  {totalOrphanCount} saved channel
+                  {totalOrphanCount === 1 ? '' : 's'} belong to disabled or
+                  removed sources.
+                </span>
+                <Button
+                  size="xs"
+                  intent="alert-subtle"
+                  leftIcon={<LuTrash2 className="h-3.5 w-3.5" />}
+                  onClick={cleanOrphansModal.open}
+                >
+                  Hide orphan channels ({totalOrphanCount})
+                </Button>
               </div>
             ) : null}
             {channels.length > 0 || groupMergeEntries.length > 0 ? (
@@ -2170,6 +2398,65 @@ export function ChannelsMenu() {
       <ConfirmationDialog {...batchRemoveConfirm} />
       <ConfirmationDialog {...sourceRemoveConfirm} />
       <ConfirmationDialog {...sourceUnlinkConfirm} />
+      <BatchPreviewModal
+        isOpen={deduplicateModal.isOpen}
+        onClose={deduplicateModal.close}
+        onConfirm={deduplicateChannels}
+        title="Deduplicate channels?"
+        actionText={`Deduplicate (${duplicateExtraCount})`}
+        actionIntent="primary"
+        sections={[
+          { title: 'Channels to merge', items: duplicateGroupItems },
+        ]}
+      >
+        <p>
+          Merge {duplicateExtraCount} duplicate channel
+          {duplicateExtraCount === 1 ? '' : 's'} across {duplicateGroups.length}{' '}
+          group{duplicateGroups.length === 1 ? '' : 's'}. This covers all your
+          channels, including those outside the current filter.
+        </p>
+        <p>
+          Each kept channel receives the streams of its duplicates. The
+          duplicates move to Removed channels, where you can restore them.
+          Nothing changes on your devices until you click Save.
+        </p>
+      </BatchPreviewModal>
+      <ConfirmationDialog {...acceptSuggestionsConfirm} />
+      <BatchPreviewModal
+        isOpen={cleanOrphansModal.isOpen}
+        onClose={cleanOrphansModal.close}
+        onConfirm={() =>
+          removeChannels(orphanChannels.map((channel) => channel.id))
+        }
+        title="Hide orphan channels?"
+        actionText={`Hide (${totalOrphanCount})`}
+        sections={[
+          {
+            title: 'Disabled sources (still in Addons)',
+            items: orphanSourceItems('disabled'),
+          },
+          {
+            title: 'Sources no longer in your configuration',
+            items: orphanSourceItems('missing'),
+          },
+        ]}
+      >
+        <p>
+          Move {totalOrphanCount} channel{totalOrphanCount === 1 ? '' : 's'} to
+          Removed channels, where you can restore them with their settings. This
+          covers all your channels, including those outside the current filter.
+        </p>
+        {orphanSources.some((source) => source.status === 'disabled') ? (
+          <p>
+            Channels from a disabled source stay hidden if you enable it again,
+            until you restore them.
+          </p>
+        ) : null}
+        <p>
+          Custom channels and channels with manual streams are not affected.
+          Nothing changes on your devices until you click Save.
+        </p>
+      </BatchPreviewModal>
       <CustomChannelModal
         open={customChannelModal.isOpen}
         onOpenChange={(open) => {
@@ -2182,6 +2469,7 @@ export function ChannelsMenu() {
       />
       <ChannelMappingModal
         channel={mappingChannel}
+        autoFocusStreamSearch={focusStreamSearch}
         loadingSources={alternativesQuery.isFetching}
         sourcesError={alternativesQuery.error?.message}
         sourcesWarning={alternativesQuery.data?.warning}
@@ -2193,6 +2481,7 @@ export function ChannelsMenu() {
             if (manualHlsModal.isOpen) return;
             mappingModal.close();
             setMappingChannelId(null);
+            setFocusStreamSearch(false);
           }
         }}
         linkStreamTarget={

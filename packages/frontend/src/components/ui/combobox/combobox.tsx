@@ -129,9 +129,21 @@ export type ComboboxProps = Omit<
      */
     defaultValue?: string[];
     /**
-     * Ref to the input element
+     * Ref to the hidden form input element
      */
     inputRef?: React.Ref<HTMLInputElement>;
+    /**
+     * Ref to the search input inside the popover
+     */
+    searchInputRef?: React.Ref<HTMLInputElement>;
+    /**
+     * Controlled open state for the popover
+     */
+    open?: boolean;
+    /**
+     * Callback fired when the popover open state changes
+     */
+    onOpenChange?: (open: boolean) => void;
     /**
      * Close the popover when an item is selected
      */
@@ -178,6 +190,9 @@ export const Combobox = React.forwardRef<HTMLButtonElement, ComboboxProps>(
         multiple = false,
         defaultValue,
         inputRef,
+        searchInputRef,
+        open: controlledOpen,
+        onOpenChange: controlledOnOpenChange,
         keepOpenOnSelect = true,
         maxItems,
         virtualized = false,
@@ -209,12 +224,16 @@ export const Combobox = React.forwardRef<HTMLButtonElement, ComboboxProps>(
       controlledValue || defaultValue || []
     );
 
-    const [open, setOpen] = React.useState(false);
+    const [uncontrolledOpen, setUncontrolledOpen] = React.useState(false);
+    const open = controlledOpen ?? uncontrolledOpen;
     const [search, setSearch] = React.useState('');
     const [activeValue, setActiveValue] = React.useState('');
     const listRef = React.useRef<HTMLDivElement>(null);
     const handleOpenChange = (nextOpen: boolean) => {
-      setOpen(nextOpen);
+      if (controlledOpen === undefined) {
+        setUncontrolledOpen(nextOpen);
+      }
+      controlledOnOpenChange?.(nextOpen);
       if (!nextOpen) {
         setSearch('');
         setActiveValue('');
@@ -461,6 +480,7 @@ export const Combobox = React.forwardRef<HTMLButtonElement, ComboboxProps>(
                 : {})}
             >
               <CommandInput
+                ref={searchInputRef}
                 placeholder={placeholder}
                 aria-label={placeholder || 'Search options'}
                 onValueChange={(text) => {

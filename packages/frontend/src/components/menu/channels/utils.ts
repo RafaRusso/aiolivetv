@@ -801,6 +801,15 @@ export function channelHasPlayableStream(channel: ChannelInfo) {
   );
 }
 
+export function countActiveChannelStreams(channel: ChannelInfo) {
+  return channel.mappings.filter(
+    (mapping) =>
+      mapping.canStream &&
+      mapping.enabled &&
+      !isChannelSuggestion(mapping.confidence)
+  ).length;
+}
+
 export function channelHasSchedule(channel: ChannelInfo) {
   return (
     channel.epgProvider === true ||
@@ -822,6 +831,757 @@ export function compactChannelLabel(name: string) {
     .toLowerCase()
     .replace(/\b(hd|fhd|uhd|4k|sd|tv|channel|canal|rede|live)\b/g, '')
     .replace(/[^a-z0-9]+/g, '');
+}
+
+const DEDUP_LEADING_SYMBOLS_RE =
+  /^[\s\p{Extended_Pictographic}\p{Regional_Indicator}\p{So}\p{Sk}\uFE0E\uFE0F\u200D\-–—|:·•/\\~*]+/u;
+
+const DEDUP_REGION_CODES =
+  'br|us|uk|gb|pt|es|fr|de|it|ca|au|nz|mx|ar|cl|co|pe|uy|py|bo|ec|ve|cr|pa|do|pr|gt|hn|sv|ni|cu|la|lat|latam|int|intl|eu|nl|be|ch|at|se|no|dk|fi|ie|pl|cz|sk|hu|ro|bg|gr|tr|ru|ua|il|ae|sa|in|jp|kr|cn|tw|hk|sg|ph|id|my|th|vn|za|ng|eg|bra|usa|por|esp|eng|ger|fra|ita|can|mex|arg|col|chi|per|uru|par|bol|ecu|ven|gbr|pt-br|en-us|en-gb|es-es|es-la|es-mx|fr-ca|hd|fhd|uhd|4k|sd';
+
+const DEDUP_COUNTRY_PREFIX_BRACKETED_RE = new RegExp(
+  String.raw`^[\[(]\s*(${DEDUP_REGION_CODES})\s*[\])]\s*(?:[-–—|:·•/]+\s*)?`,
+  'i'
+);
+
+const DEDUP_COUNTRY_PREFIX_SEP_RE = new RegExp(
+  String.raw`^(${DEDUP_REGION_CODES})\s*(?:\||:|·|•|\s+-\s+|\s+\/\s+)\s*`,
+  'i'
+);
+
+const DEDUP_BRACKETED_TAG_PATTERN = String.raw`\s*[\[(]\s*(?:0*1|4k|uhd|full\s*hd|fhd2?|hd2?|sd2?|h\.?26[456]|x26[45]|hevc|1080p?|720p?|2160p?|raw|alt|bkp|backup)\s*[\])]`;
+const DEDUP_BRACKETED_TAG_TEST_RE = new RegExp(
+  DEDUP_BRACKETED_TAG_PATTERN,
+  'i'
+);
+const DEDUP_BRACKETED_TAG_REPLACE_RE = new RegExp(
+  DEDUP_BRACKETED_TAG_PATTERN,
+  'gi'
+);
+
+const DEDUP_QUALITY_TOKEN_PATTERN = String.raw`\b(?:4k|uhd|full\s+hd|fhd2?|hd2?|sd2?|h\.?26[456]|x26[45]|hevc|1080p|720p|2160p)\b`;
+const DEDUP_QUALITY_TOKEN_TEST_RE = new RegExp(
+  DEDUP_QUALITY_TOKEN_PATTERN,
+  'i'
+);
+const DEDUP_QUALITY_TOKEN_REPLACE_RE = new RegExp(
+  DEDUP_QUALITY_TOKEN_PATTERN,
+  'gi'
+);
+
+const DEDUP_NUMBERED_TAG_RE = /[[(]\s*(\d+)\s*[\])]/g;
+const DEDUP_FLAG_RE = /([\u{1F1E6}-\u{1F1FF}])([\u{1F1E6}-\u{1F1FF}])/gu;
+/** Subdivision flags (England, Scotland, Wales) are a black flag plus tags. */
+const DEDUP_UK_NATION_FLAG_RE = /\u{1F3F4}[\u{E0061}-\u{E007A}]+\u{E007F}/gu;
+const DEDUP_QUALITY_PREFIXES = new Set(['hd', 'fhd', 'uhd', '4k', 'sd']);
+
+const DEDUP_REGION_ALIASES: Record<string, string> = {
+  bra: 'br',
+  'pt-br': 'br',
+  usa: 'us',
+  'en-us': 'us',
+  gb: 'uk',
+  gbr: 'uk',
+  'en-gb': 'uk',
+  por: 'pt',
+  esp: 'es',
+  'es-es': 'es',
+  ger: 'de',
+  fra: 'fr',
+  ita: 'it',
+  can: 'ca',
+  'fr-ca': 'ca',
+  mex: 'mx',
+  'es-mx': 'mx',
+  arg: 'ar',
+  chi: 'cl',
+  col: 'co',
+  per: 'pe',
+  uru: 'uy',
+  par: 'py',
+  bol: 'bo',
+  ecu: 'ec',
+  ven: 've',
+  'es-la': 'latam',
+  lat: 'latam',
+  la: 'latam',
+  intl: 'int',
+};
+
+function normalizeDedupRegion(region: string) {
+  const code = region.trim().toLowerCase();
+  return DEDUP_REGION_ALIASES[code] ?? code;
+}
+
+/**
+ * Split a channel name into the text that identifies it for deduplication and
+ * the regions it declares (`BR | `, `[US]`, flag emojis). Quality/codec tags, a
+ * `(1)` copy index, leading symbols and Latin accents are dropped from the key.
+ * Other indexes such as `(2)` and non-Latin letters stay, because they may be
+ * all that tells two channels apart.
+ */
+export function parseChannelNameForDedup(name: string): {
+  key: string;
+  regions: string[];
+} {
+  const regions = new Set<string>();
+  let value = (name ?? '')
+    .replace(DEDUP_UK_NATION_FLAG_RE, () => {
+      regions.add('uk');
+      return ' ';
+    })
+    .replace(DEDUP_FLAG_RE, (_flag, first: string, second: string) => {
+      const letters = [first, second].map((symbol) =>
+        String.fromCharCode(symbol.codePointAt(0)! - 0x1f1e6 + 97)
+      );
+      regions.add(normalizeDedupRegion(letters.join('')));
+      return ' ';
+    })
+    .normalize('NFD')
+    .replace(/(\p{Script=Latin})[\u0300-\u036f]+/gu, '$1');
+
+  const stripRegion = (_prefix: string, code: string) => {
+    const region = normalizeDedupRegion(code);
+    if (!DEDUP_QUALITY_PREFIXES.has(region)) regions.add(region);
+    return '';
+  };
+  // Repeatedly strip leading emojis/symbols and country/region prefixes until stable.
+  let previous: string;
+  do {
+    previous = value;
+    value = value.replace(DEDUP_LEADING_SYMBOLS_RE, '');
+    value = value.replace(DEDUP_COUNTRY_PREFIX_BRACKETED_RE, stripRegion);
+    value = value.replace(DEDUP_COUNTRY_PREFIX_SEP_RE, stripRegion);
+  } while (value !== previous);
+
+  value = value.replace(DEDUP_BRACKETED_TAG_REPLACE_RE, ' ');
+  value = value.replace(DEDUP_QUALITY_TOKEN_REPLACE_RE, ' ');
+  const indexes: string[] = [];
+  value = value.replace(DEDUP_NUMBERED_TAG_RE, (_tag, index: string) => {
+    indexes.push(`(${Number(index)})`);
+    return ' ';
+  });
+  value = value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}+]+/gu, ' ')
+    .trim()
+    .normalize('NFC');
+
+  return {
+    // An index alone does not identify a channel.
+    key: value ? [value, ...indexes].join(' ') : '',
+    regions: [...regions].sort(),
+  };
+}
+
+/** Name prefix and source metadata together; a conflict is its own region. */
+function getChannelDedupRegion(
+  channel: ChannelInfo,
+  nameRegions: readonly string[]
+): string | undefined {
+  const regions = new Set(nameRegions);
+  if (channel.country?.trim()) {
+    regions.add(normalizeDedupRegion(channel.country));
+  }
+  return regions.size > 0 ? [...regions].sort().join('+') : undefined;
+}
+
+function getChannelNameCleanlinessScore(name: string): number {
+  const trimmed = name.trim();
+  const withoutDiacritics = trimmed
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  let score = 0;
+  if (!DEDUP_LEADING_SYMBOLS_RE.test(trimmed)) score += 1;
+  const withoutSymbols = withoutDiacritics.replace(
+    DEDUP_LEADING_SYMBOLS_RE,
+    ''
+  );
+  if (
+    !DEDUP_COUNTRY_PREFIX_BRACKETED_RE.test(withoutSymbols) &&
+    !DEDUP_COUNTRY_PREFIX_SEP_RE.test(withoutSymbols)
+  ) {
+    score += 1;
+  }
+  if (
+    !DEDUP_BRACKETED_TAG_TEST_RE.test(withoutSymbols) &&
+    !DEDUP_QUALITY_TOKEN_TEST_RE.test(withoutSymbols)
+  ) {
+    score += 1;
+  }
+  return score;
+}
+
+function isBetterPrimaryChannel(
+  candidate: ChannelInfo,
+  candidateIndex: number,
+  currentBest: ChannelInfo,
+  currentBestIndex: number
+): boolean {
+  const candidateHasGuide =
+    channelHasSchedule(candidate) || Boolean(candidate.epgSource);
+  const bestHasGuide =
+    channelHasSchedule(currentBest) || Boolean(currentBest.epgSource);
+  if (candidateHasGuide !== bestHasGuide) return candidateHasGuide;
+
+  const candidateClean = getChannelNameCleanlinessScore(candidate.name);
+  const bestClean = getChannelNameCleanlinessScore(currentBest.name);
+  if (candidateClean !== bestClean) return candidateClean > bestClean;
+
+  const candidateStreams = countActiveChannelStreams(candidate);
+  const bestStreams = countActiveChannelStreams(currentBest);
+  if (candidateStreams !== bestStreams) return candidateStreams > bestStreams;
+
+  if (candidate.enabled !== currentBest.enabled) return candidate.enabled;
+
+  return candidateIndex < currentBestIndex;
+}
+
+export type DuplicateChannelMergeGroup = {
+  key: string;
+  name: string;
+  primaryId: string;
+  duplicateIds: string[];
+  channelIds: string[];
+};
+
+type DedupEntry = {
+  channel: ChannelInfo;
+  index: number;
+  region: string | undefined;
+};
+
+/**
+ * Channels of different countries are different channels. A channel without a
+ * country only joins the others when they all agree on a single country.
+ */
+function splitDedupEntriesByRegion(entries: DedupEntry[]): DedupEntry[][] {
+  const byRegion = new Map<string, DedupEntry[]>();
+  for (const entry of entries) {
+    if (entry.region === undefined) continue;
+    const list = byRegion.get(entry.region);
+    if (list) list.push(entry);
+    else byRegion.set(entry.region, [entry]);
+  }
+  return byRegion.size <= 1 ? [entries] : [...byRegion.values()];
+}
+
+/** The user already said this channel must not play a stream the other one has. */
+function rejectsLinkedStream(channel: ChannelInfo, other: ChannelInfo) {
+  if (!channel.rejectedStreams?.length) return false;
+  const rejected = new Set(
+    channel.rejectedStreams.map((item) =>
+      streamSourceKey(item.addonId, item.channelId)
+    )
+  );
+  return other.mappings.some(
+    (mapping) =>
+      !isChannelSuggestion(mapping.confidence) &&
+      rejected.has(streamSourceKey(mapping.addonId, mapping.channelId))
+  );
+}
+
+export function findDuplicateChannelGroups(
+  channels: ReadonlyArray<ChannelInfo & { hidden?: boolean }>
+): DuplicateChannelMergeGroup[] {
+  const buckets = new Map<string, DedupEntry[]>();
+
+  channels.forEach((channel, index) => {
+    if (channel.hidden) return;
+    const { key, regions } = parseChannelNameForDedup(channel.name);
+    if (key.length < 2) return;
+    const entry = {
+      channel,
+      index,
+      region: getChannelDedupRegion(channel, regions),
+    };
+    const list = buckets.get(key);
+    if (list) list.push(entry);
+    else buckets.set(key, [entry]);
+  });
+
+  const groups: DuplicateChannelMergeGroup[] = [];
+  for (const [key, bucket] of buckets) {
+    if (bucket.length < 2) continue;
+    for (const entries of splitDedupEntriesByRegion(bucket)) {
+      let best = entries[0];
+      for (const entry of entries.slice(1)) {
+        if (
+          isBetterPrimaryChannel(
+            entry.channel,
+            entry.index,
+            best.channel,
+            best.index
+          )
+        ) {
+          best = entry;
+        }
+      }
+      const duplicateIds = entries
+        .filter(
+          (entry) =>
+            entry.channel.id !== best.channel.id &&
+            !rejectsLinkedStream(best.channel, entry.channel)
+        )
+        .map((entry) => entry.channel.id);
+      if (duplicateIds.length === 0) continue;
+      groups.push({
+        key,
+        name: best.channel.name,
+        primaryId: best.channel.id,
+        duplicateIds,
+        channelIds: [best.channel.id, ...duplicateIds],
+      });
+    }
+  }
+  return groups;
+}
+
+function mergedStreamDedupKeys(
+  mapping: ChannelInfo['mappings'][number]
+): string[] {
+  const keys = [`${mapping.addonId}\0${mapping.channelId || mapping.id}`];
+  if (isManualStreamMapping(mapping) && mapping.url?.trim()) {
+    keys.push(`${MANUAL_STREAM_ADDON_ID}\0url:${mapping.url.trim()}`);
+  }
+  return keys;
+}
+
+/** Between versions of one stream: playing > linked > disabled > suggested. */
+function streamVersionRank(mapping: ChannelInfo['mappings'][number]) {
+  if (isChannelSuggestion(mapping.confidence)) return 0;
+  if (!mapping.enabled) return 1;
+  return mapping.canStream || isManualStreamMapping(mapping) ? 3 : 2;
+}
+
+function mergeChannelStreams(
+  primary: ChannelInfo,
+  duplicates: ChannelInfo[]
+): Pick<
+  ChannelInfo,
+  'mappings' | 'rejectedStreams' | 'availableStreamSources'
+> {
+  const mappings = [...primary.mappings];
+  const indexByKey = new Map<string, number>();
+  mappings.forEach((mapping, index) => {
+    for (const key of mergedStreamDedupKeys(mapping)) {
+      if (!indexByKey.has(key)) indexByKey.set(key, index);
+    }
+  });
+
+  for (const mapping of duplicates.flatMap((channel) => channel.mappings)) {
+    const isSuggestion = isChannelSuggestion(mapping.confidence);
+    if (isSuggestion && !isVisibleChannelSuggestion(mapping.confidence)) {
+      continue;
+    }
+    // Guide-only bindings are not streams. A linked stream whose source is
+    // unavailable right now also reports canStream: false, so keep that one.
+    if (
+      !mapping.canStream &&
+      !isManualStreamMapping(mapping) &&
+      (mapping.epgProvider || isSuggestion)
+    ) {
+      continue;
+    }
+    const keys = mergedStreamDedupKeys(mapping);
+    let index = keys
+      .map((key) => indexByKey.get(key))
+      .find((found) => found !== undefined);
+    if (index === undefined) {
+      index = mappings.push(mapping) - 1;
+    } else if (
+      streamVersionRank(mapping) > streamVersionRank(mappings[index])
+    ) {
+      mappings[index] = mapping;
+    }
+    for (const key of keys) {
+      if (!indexByKey.has(key)) indexByKey.set(key, index);
+    }
+  }
+
+  const sourceKey = (item: { addonId: string; channelId: string }) =>
+    streamSourceKey(item.addonId, item.channelId);
+  const linkedKeys = new Set(
+    mappings
+      .filter((mapping) => !isChannelSuggestion(mapping.confidence))
+      .map(sourceKey)
+  );
+  const rejected = new Map(
+    [primary, ...duplicates]
+      .flatMap((channel) => channel.rejectedStreams ?? [])
+      .filter((item) => !linkedKeys.has(sourceKey(item)))
+      .map((item) => [sourceKey(item), item])
+  );
+  const nextMappings = mappings.filter(
+    (mapping) =>
+      !isChannelSuggestion(mapping.confidence) ||
+      !rejected.has(sourceKey(mapping))
+  );
+  const usedKeys = new Set(nextMappings.map(sourceKey));
+
+  return {
+    mappings: nextMappings,
+    ...(primary.rejectedStreams !== undefined || rejected.size > 0
+      ? { rejectedStreams: [...rejected.values()] }
+      : {}),
+    ...(primary.availableStreamSources !== undefined
+      ? {
+          availableStreamSources: primary.availableStreamSources.filter(
+            (item) => !usedKeys.has(sourceKey(item))
+          ),
+        }
+      : {}),
+  };
+}
+
+export type HiddenDuplicateChannel = {
+  id: string;
+  custom?: true;
+  canonicalAddonId?: string;
+  name?: string;
+  poster?: string;
+  sourceName?: string;
+  hidden: true;
+  enabled: false;
+};
+
+export type MergeDuplicateChannelsResult = {
+  channels: ChannelInfo[];
+  hiddenChannels: HiddenDuplicateChannel[];
+  groups: DuplicateChannelMergeGroup[];
+  mergedCount: number;
+  /** Primaries that took a logo or group and must be saved as customized. */
+  customizedIds: string[];
+};
+
+export function mergeDuplicateChannels(
+  channels: ChannelInfo[]
+): MergeDuplicateChannelsResult {
+  const groups = findDuplicateChannelGroups(channels);
+  if (groups.length === 0) {
+    return {
+      channels,
+      hiddenChannels: [],
+      groups: [],
+      mergedCount: 0,
+      customizedIds: [],
+    };
+  }
+
+  const byId = new Map(channels.map((channel) => [channel.id, channel]));
+  const hiddenIds = new Set<string>();
+  const hiddenChannels: HiddenDuplicateChannel[] = [];
+  const mergedPrimaries = new Map<string, ChannelInfo>();
+  const customizedIds: string[] = [];
+
+  for (const group of groups) {
+    const primary = byId.get(group.primaryId);
+    if (!primary) continue;
+
+    const duplicates = group.duplicateIds.flatMap((id) => {
+      const duplicate = byId.get(id);
+      return duplicate ? [duplicate] : [];
+    });
+    for (const duplicate of duplicates) {
+      hiddenIds.add(duplicate.id);
+      hiddenChannels.push({
+        id: duplicate.id,
+        ...(isCustomChannel(duplicate) ? { custom: true as const } : {}),
+        canonicalAddonId: duplicate.canonicalAddonId,
+        name: duplicate.name,
+        poster: duplicate.poster ?? undefined,
+        sourceName: duplicate.sourceName,
+        hidden: true,
+        enabled: false,
+      });
+    }
+
+    const poster = primary.poster
+      ? undefined
+      : duplicates.find((channel) => channel.poster)?.poster;
+    const inheritedGroup = primary.group
+      ? undefined
+      : duplicates.find((channel) => channel.group)?.group;
+    // Never replace a working guide with a chosen one that is not responding.
+    const guide = primary.epgSource
+      ? undefined
+      : duplicates.find(
+          (channel) =>
+            channel.epgSource &&
+            (channelHasSchedule(channel) || !channelHasSchedule(primary))
+        );
+    if (poster || inheritedGroup) customizedIds.push(primary.id);
+    mergedPrimaries.set(primary.id, {
+      ...primary,
+      ...mergeChannelStreams(primary, duplicates),
+      enabled:
+        primary.enabled || duplicates.some((channel) => channel.enabled),
+      ...(poster ? { poster } : {}),
+      ...(inheritedGroup ? { group: inheritedGroup } : {}),
+      ...(guide
+        ? {
+            epgSource: guide.epgSource,
+            epgMode: guide.epgMode,
+            epgFallbackSources: guide.epgFallbackSources,
+            epgProvider:
+              channelHasSchedule(primary) || channelHasSchedule(guide),
+          }
+        : {}),
+    });
+  }
+
+  const nextChannels: ChannelInfo[] = [];
+  for (const channel of channels) {
+    if (hiddenIds.has(channel.id)) continue;
+    nextChannels.push(mergedPrimaries.get(channel.id) ?? channel);
+  }
+
+  return {
+    channels: nextChannels,
+    hiddenChannels,
+    groups,
+    mergedCount: hiddenChannels.length,
+    customizedIds,
+  };
+}
+
+/**
+ * Saved channel lists (custom order, merged catalogs) may only know a merged
+ * duplicate. Put its primary in the same slot so the channel stays listed; the
+ * duplicate ID remains, so restoring it brings its place back.
+ */
+export function addPrimariesToChannelIds(
+  channelIds: string[],
+  groups: readonly DuplicateChannelMergeGroup[]
+): string[] {
+  const primaryByDuplicate = new Map(
+    groups.flatMap((group) =>
+      group.duplicateIds.map((id) => [id, group.primaryId] as const)
+    )
+  );
+  const present = new Set(channelIds);
+  const next = channelIds.flatMap((id) => {
+    const primaryId = primaryByDuplicate.get(id);
+    if (!primaryId || present.has(primaryId)) return [id];
+    present.add(primaryId);
+    return [primaryId, id];
+  });
+  return next.length === channelIds.length ? channelIds : next;
+}
+
+/**
+ * Move channels to Removed channels, keeping everything needed to restore them:
+ * name, logo, group, guide, links and rejections. `channels` supplies edits
+ * that were never saved; IDs known only from saved mappings work as well.
+ */
+export function hideChannelMappings(
+  currentMappings: UserData['channelMappings'],
+  visibleMappings: ChannelMapping[],
+  hiddenIds: ReadonlySet<string>,
+  channels: readonly ChannelInfo[]
+): ChannelMapping[] {
+  const current = currentMappings ?? [];
+  const savedById = new Map(
+    current
+      .filter((mapping) => hiddenIds.has(mapping.id))
+      .map((mapping) => [mapping.id, mapping])
+  );
+  const channelsById = new Map(
+    channels
+      .filter((channel) => hiddenIds.has(channel.id))
+      .map((channel) => [channel.id, channel])
+  );
+  const projectedById = new Map(
+    buildVisibleChannelMappings(
+      [...channelsById.values()],
+      [...savedById.values()],
+      new Set(),
+      new WeakMap()
+    ).map((mapping) => [mapping.id, mapping])
+  );
+  return [
+    ...visibleMappings.filter((mapping) => !hiddenIds.has(mapping.id)),
+    ...current.filter(
+      (mapping) => mapping.hidden && !hiddenIds.has(mapping.id)
+    ),
+    ...[...hiddenIds].map((id) => {
+      const saved = savedById.get(id);
+      const channel = channelsById.get(id);
+      return {
+        ...saved,
+        ...projectedById.get(id),
+        id,
+        ...(channel?.custom || saved?.custom ? { custom: true as const } : {}),
+        hidden: true as const,
+        enabled: false,
+        name: channel?.name ?? saved?.name,
+        poster: channel?.poster ?? saved?.poster ?? undefined,
+        canonicalAddonId: channel?.canonicalAddonId ?? saved?.canonicalAddonId,
+      };
+    }),
+  ];
+}
+
+export function acceptAllSuggestionsInView(
+  channels: ChannelInfo[],
+  channelIds?: ReadonlySet<string>
+): ChannelInfo[] {
+  if (channelIds && channelIds.size === 0) return channels;
+  let anyChanged = false;
+  const next = channels.map((channel) => {
+    if (channelIds && !channelIds.has(channel.id)) return channel;
+    const hasPending = channel.mappings.some((mapping) =>
+      isVisibleChannelSuggestion(mapping.confidence)
+    );
+    if (!hasPending) return channel;
+    anyChanged = true;
+    return {
+      ...channel,
+      mappings: channel.mappings.map((mapping) =>
+        isVisibleChannelSuggestion(mapping.confidence)
+          ? { ...mapping, confidence: 1 }
+          : mapping
+      ),
+    };
+  });
+  return anyChanged ? next : channels;
+}
+
+export type ChannelSourceState = {
+  /** `unknown` sources cannot be judged from this config, so they are kept. */
+  status: 'active' | 'disabled' | 'missing' | 'unknown';
+  key: string;
+  label?: string;
+};
+
+// The engine names each addon `${preset.instanceId}${4 hex digits of a hash}`.
+const ADDON_INSTANCE_HASH_RE = /^[0-9a-f]{4}$/;
+
+export function createChannelSourceResolver({
+  sources,
+  presets,
+  parentConfig,
+}: {
+  sources: ReadonlyArray<
+    Pick<ChannelSourceDiagnostic, 'instanceId' | 'presetId'>
+  >;
+  presets: UserData['presets'] | undefined;
+  parentConfig?: UserData['parentConfig'];
+}): (addonId: string) => ChannelSourceState {
+  const reported = new Set(sources.map((source) => source.instanceId));
+  // Presets inherited from a parent config are not listed in this one.
+  const hasInheritedPresets =
+    Boolean(parentConfig) &&
+    parentConfig?.mergeStrategies?.presets !== 'override';
+  const cache = new Map<string, ChannelSourceState>();
+
+  const resolve = (addonId: string): ChannelSourceState => {
+    const owners = (presets ?? []).filter(
+      ({ instanceId }) =>
+        instanceId &&
+        addonId.startsWith(instanceId) &&
+        (addonId.length === instanceId.length ||
+          ADDON_INSTANCE_HASH_RE.test(addonId.slice(instanceId.length)))
+    );
+    if (reported.has(addonId) || owners.some((preset) => preset.enabled)) {
+      return { status: 'active', key: addonId };
+    }
+    if (hasInheritedPresets) return { status: 'unknown', key: addonId };
+    const [disabled] = owners;
+    if (!disabled) return { status: 'missing', key: addonId };
+    const name: unknown = disabled.options?.name;
+    return {
+      status: 'disabled',
+      key: disabled.instanceId,
+      label: typeof name === 'string' && name.trim() ? name : disabled.type,
+    };
+  };
+
+  return (addonId) => {
+    let state = cache.get(addonId);
+    if (!state) {
+      state = resolve(addonId);
+      cache.set(addonId, state);
+    }
+    return state;
+  };
+}
+
+type OrphanCandidate = Pick<ChannelInfo, 'id' | 'custom'> & {
+  canonicalAddonId?: string;
+  hidden?: boolean;
+  sourceName?: string;
+  mappings?: ReadonlyArray<{
+    addonId: string;
+    channelId?: string;
+    url?: string | null;
+  }>;
+  streams?: ReadonlyArray<{
+    addonId: string;
+    channelId?: string;
+    url?: string | null;
+  }>;
+};
+
+/**
+ * Channels the server no longer lists because their source is disabled or gone.
+ * Mirrors the server: a custom channel, any manual stream, or a link to the
+ * channel's own ID in a live source keeps it visible.
+ */
+export function findOrphanSourceChannels<T extends OrphanCandidate>(
+  channels: ReadonlyArray<T>,
+  resolveSource: (addonId: string) => ChannelSourceState
+): T[] {
+  const isOrphanSource = (addonId: string) => {
+    const { status } = resolveSource(addonId);
+    return status === 'disabled' || status === 'missing';
+  };
+  return channels.filter((channel) => {
+    if (channel.hidden || isCustomChannel(channel)) return false;
+    if (
+      channel.canonicalAddonId === undefined ||
+      channel.canonicalAddonId === MANUAL_STREAM_ADDON_ID ||
+      !isOrphanSource(channel.canonicalAddonId)
+    ) {
+      return false;
+    }
+    return ![...(channel.mappings ?? []), ...(channel.streams ?? [])].some(
+      (stream) =>
+        isManualStreamMapping(stream) ||
+        (stream.channelId === channel.id && !isOrphanSource(stream.addonId))
+    );
+  });
+}
+
+export type OrphanSourceSummary = {
+  key: string;
+  label: string;
+  status: 'disabled' | 'missing';
+  count: number;
+};
+
+export function summarizeOrphansBySource(
+  orphans: ReadonlyArray<OrphanCandidate>,
+  resolveSource: (addonId: string) => ChannelSourceState
+): OrphanSourceSummary[] {
+  const bySource = new Map<string, OrphanSourceSummary>();
+  for (const channel of orphans) {
+    if (!channel.canonicalAddonId) continue;
+    const { key, label, status } = resolveSource(channel.canonicalAddonId);
+    if (status !== 'disabled' && status !== 'missing') continue;
+    const current = bySource.get(key);
+    if (current) {
+      current.count += 1;
+      continue;
+    }
+    bySource.set(key, {
+      key,
+      label: label ?? (channel.sourceName?.trim() || `Source ${key}`),
+      status,
+      count: 1,
+    });
+  }
+  return [...bySource.values()].sort((a, b) => b.count - a.count);
 }
 
 export function findDuplicateGroups(channels: ChannelInfo[]) {

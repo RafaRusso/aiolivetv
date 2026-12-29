@@ -39,6 +39,7 @@ type ChannelMappingModalProps = {
   onEditManualStream: (mapping: ChannelInfo['mappings'][number]) => void;
   onSetCanonical: (addonId: string) => void;
   preventDismiss?: boolean;
+  autoFocusStreamSearch?: boolean;
   loadingSources?: boolean;
   sourcesError?: string;
   sourcesWarning?: string;
@@ -67,6 +68,7 @@ export function ChannelMappingModal({
   onSetCanonical,
   onToggleStream,
   preventDismiss = false,
+  autoFocusStreamSearch = false,
   loadingSources = false,
   sourcesError,
   sourcesWarning,
@@ -81,6 +83,44 @@ export function ChannelMappingModal({
       })) ?? [],
     [channel?.availableStreamSources]
   );
+
+  const [streamSearchOpen, setStreamSearchOpen] = React.useState(false);
+  const streamSearchInputRef = React.useRef<HTMLInputElement>(null);
+  const pendingAutoFocusRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (open && autoFocusStreamSearch) {
+      pendingAutoFocusRef.current = true;
+    } else if (!open) {
+      pendingAutoFocusRef.current = false;
+      setStreamSearchOpen(false);
+    }
+  }, [open, autoFocusStreamSearch, channel?.id]);
+
+  React.useEffect(() => {
+    if (
+      !open ||
+      !pendingAutoFocusRef.current ||
+      streamSourceOptions.length === 0
+    ) {
+      return;
+    }
+    pendingAutoFocusRef.current = false;
+    setStreamSearchOpen(true);
+    let cancelled = false;
+    const frame = requestAnimationFrame(() => {
+      if (cancelled) return;
+      requestAnimationFrame(() => {
+        if (!cancelled) {
+          streamSearchInputRef.current?.focus();
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [open, streamSourceOptions.length]);
 
   if (!channel) return null;
 
@@ -102,6 +142,11 @@ export function ChannelMappingModal({
       title={channel.name}
       description="Review stream mappings and suggestions for this channel."
       contentClass="max-w-2xl w-[calc(100vw-2rem)] min-w-0 max-h-[90vh] overflow-x-hidden overflow-y-auto"
+      onOpenAutoFocus={(event) => {
+        if (autoFocusStreamSearch && streamSourceOptions.length > 0) {
+          event.preventDefault();
+        }
+      }}
       onInteractOutside={(event) => {
         if (preventDismiss) event.preventDefault();
       }}
@@ -159,6 +204,9 @@ export function ChannelMappingModal({
               <Combobox
                 label="Link stream source"
                 virtualized
+                open={streamSearchOpen}
+                onOpenChange={setStreamSearchOpen}
+                searchInputRef={streamSearchInputRef}
                 placeholder="Search stream channels..."
                 value={linkStreamTarget ? [linkStreamTarget] : []}
                 onValueChange={(value) =>
